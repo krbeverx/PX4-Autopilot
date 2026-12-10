@@ -564,6 +564,7 @@ LSM303D::measureMagnetometer()
 	perf_end(_mag_sample_perf);
 }
 
+/*
 void
 LSM303D::print_status()
 {
@@ -586,4 +587,20 @@ LSM303D::print_status()
 				 (unsigned)_checked_values[i]);
 		}
 	}
+
+}*/
+void
+LSM303D::print_status()
+{
+    I2CSPIDriverBase::print_status();
+
+    perf_print_counter(_accel_sample_perf);
+    perf_print_counter(_mag_sample_perf);
+    perf_print_counter(_bad_registers);
+    perf_print_counter(_bad_values);
+    perf_print_counter(_accel_duplicates);
+
+    // Diagnostic build 01:
+    // Live register reads disabled to prevent
+    // unscheduled access to the SPI bus.
 }
