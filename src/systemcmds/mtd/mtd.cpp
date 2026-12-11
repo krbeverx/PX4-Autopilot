@@ -64,6 +64,7 @@
 #include <nuttx/fs/nxffs.h>
 #include <nuttx/fs/ioctl.h>
 #include <nuttx/drivers/drivers.h>
+#include <crc32.h>
 
 #include <arch/board/board.h>
 
