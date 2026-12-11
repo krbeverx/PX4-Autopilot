@@ -179,6 +179,218 @@ static int mtd_status(void)
 	return ret;
 }
 
+
+/****************************************************************************
+ * DiagFRAM04: Read-only raw FRAM verification
+ ****************************************************************************/
+
+static int mtd_verify(const mtd_instance_s &instance)
+{
+    struct mtd_dev_s *dev = instance.mtd_dev;
+
+    if (dev == nullptr ||
+        dev->ioctl == nullptr ||
+        dev->bread == nullptr) {
+        PX4_ERR("MTD device unavailable");
+        return 1;
+    }
+
+    struct mtd_geometry_s geo {};
+
+    int ret = dev->ioctl(
+        dev, MTDIOC_GEOMETRY,
+        (unsigned long)((uintptr_t)&geo));
+
+    if (ret < 0) {
+        PX4_ERR("Geometry query failed: %d", ret);
+        return 1;
+    }
+
+    printf("\nFRAM Verification\n");
+    printf("-------------------------------\n");
+
+    printf("Device ID:       0x%08lx\n",
+           (unsigned long)instance.devid);
+
+    printf("Block size:      %lu bytes\n",
+           (unsigned long)geo.blocksize);
+
+    printf("Erase size:      %lu bytes\n",
+           (unsigned long)geo.erasesize);
+
+    printf("Erase blocks:    %lu\n",
+           (unsigned long)geo.neraseblocks);
+
+    const unsigned long capacity =
+        (unsigned long)geo.erasesize *
+        geo.neraseblocks;
+
+    printf("Capacity:        %lu bytes\n", capacity);
+
+    constexpr unsigned BLOCK_SIZE = 32;
+    constexpr unsigned CHUNK_BLOCKS = 8;
+    constexpr unsigned CHUNK_SIZE =
+        BLOCK_SIZE * CHUNK_BLOCKS;
+
+    if (geo.blocksize != BLOCK_SIZE ||
+        geo.erasesize != BLOCK_SIZE ||
+        geo.neraseblocks != 512) {
+        PX4_ERR("Unexpected FRAM geometry");
+        return 1;
+    }
+
+    const unsigned total_blocks =
+        capacity / BLOCK_SIZE;
+
+    struct partition_info_s info {};
+
+    ret = dev->ioctl(
+        dev, BIOC_PARTINFO,
+        (unsigned long)((uintptr_t)&info));
+
+    if (ret < 0) {
+        PX4_ERR("BIOC_PARTINFO failed: %d", ret);
+        return 1;
+    }
+
+    printf("\nBIOC_PARTINFO:\n");
+
+    printf("  Sector size:   %lu bytes\n",
+           (unsigned long)info.sectorsize);
+
+    printf("  Sector count:  %lu\n",
+           (unsigned long)info.numsectors);
+
+    printf("  Start sector:  %lu\n",
+           (unsigned long)info.startsector);
+
+    if (info.sectorsize != BLOCK_SIZE ||
+        info.numsectors != total_blocks ||
+        info.startsector != 0) {
+        PX4_ERR("Partition geometry mismatch");
+        return 1;
+    }
+
+    uint8_t single[BLOCK_SIZE];
+    uint8_t multi[CHUNK_SIZE];
+
+    uint32_t crc_single = 0;
+    uint32_t crc_multi = 0;
+
+    unsigned single_reads = 0;
+    unsigned multi_reads = 0;
+    unsigned mismatches = 0;
+    unsigned zero_bytes = 0;
+    unsigned ff_bytes = 0;
+
+    printf("\nReading FRAM...\n");
+
+    for (unsigned block = 0;
+         block < total_blocks;
+         block += CHUNK_BLOCKS) {
+
+        unsigned count = total_blocks - block;
+
+        if (count > CHUNK_BLOCKS) {
+            count = CHUNK_BLOCKS;
+        }
+
+        ssize_t result = dev->bread(
+            dev, block, count, multi);
+
+        if (result != (ssize_t)count) {
+            PX4_ERR("Multi-block read failed at %u",
+                    block);
+            return 1;
+        }
+
+        multi_reads++;
+
+        crc_multi = crc32part(
+            multi,
+            count * BLOCK_SIZE,
+            crc_multi);
+
+        for (unsigned j = 0; j < count; j++) {
+
+            result = dev->bread(
+                dev, block + j, 1, single);
+
+            if (result != 1) {
+                PX4_ERR("Single-block read failed at %u",
+                        block + j);
+                return 1;
+            }
+
+            single_reads++;
+
+            crc_single = crc32part(
+                single,
+                BLOCK_SIZE,
+                crc_single);
+
+            if (memcmp(single,
+                       multi + j * BLOCK_SIZE,
+                       BLOCK_SIZE) != 0) {
+
+                mismatches++;
+
+                printf("Mismatch at block %u\n",
+                       block + j);
+            }
+
+            for (unsigned k = 0;
+                 k < BLOCK_SIZE; k++) {
+
+                if (single[k] == 0x00) {
+                    zero_bytes++;
+                }
+
+                if (single[k] == 0xFF) {
+                    ff_bytes++;
+                }
+            }
+        }
+    }
+
+    printf("\nRead verification:\n");
+
+    printf("  Single blocks: %u/%u\n",
+           single_reads, total_blocks);
+
+    printf("  Multi reads:   %u\n", multi_reads);
+    printf("  Data checked:  %lu bytes\n", capacity);
+    printf("  Mismatches:    %u\n", mismatches);
+
+    printf("  Single CRC32:  0x%08lx\n",
+           (unsigned long)crc_single);
+
+    printf("  Multi CRC32:   0x%08lx\n",
+           (unsigned long)crc_multi);
+
+    printf("  Zero bytes:    %u\n", zero_bytes);
+    printf("  0xFF bytes:    %u\n", ff_bytes);
+
+    bool uniform_data =
+        zero_bytes == capacity ||
+        ff_bytes == capacity;
+
+    if (uniform_data) {
+        PX4_WARN("Entire device contains uniform data");
+    }
+
+    bool passed =
+        single_reads == total_blocks &&
+        mismatches == 0 &&
+        crc_single == crc_multi &&
+        !uniform_data;
+
+    printf("\nRESULT: %s\n",
+           passed ? "PASS" : "FAIL");
+
+    return passed ? 0 : 1;
+}
+
 static void print_usage()
 {
 #if !defined(CONSTRAINED_FLASH)
@@ -197,6 +409,8 @@ static void print_usage()
 	PRINT_MODULE_USAGE_PARAM_COMMENT("The commands 'readtest', 'rwtest' and 'erase' have an optional parameter:");
 	PRINT_MODULE_USAGE_ARG("<partition_name1> [<partition_name2> ...]",
 			       "Partition names (eg. /fs/mtd_params), use system default if not provided", true);
+#else
+    printf("mtd status | verify\n");
 #endif
 }
 
@@ -435,7 +649,17 @@ int mtd_main(int argc, char *argv[])
 			return mtd_status();
 		}
 
-		if (!strcmp(argv[myoptind],  "erase")) {
+		if (!strcmp(argv[myoptind], "verify")) {
+
+            if (instances[instance] == nullptr) {
+                PX4_ERR("Invalid MTD instance");
+                return 1;
+            }
+
+            return mtd_verify(*instances[instance]);
+        }
+
+        if (!strcmp(argv[myoptind],  "erase")) {
 			return mtd_erase(*instances[instance]);
 		}
 	}
