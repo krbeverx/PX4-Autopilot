@@ -103,7 +103,50 @@ static int mtd_status(void)
 					printf("  erasesize:      %lu\n", erasesize);
 					printf("  neraseblocks:   %lu\n", neraseblocks);
 					printf("  No. partitions: %u\n", instances[i]->n_partitions_current);
+                                        // DiagFRAM01A: Display initialization diagnostics.
 
+                                        printf("\n  --- MTD Diagnostics ---\n");
+
+                                        printf("  Device ID:       0x%08lx\n",
+                                               (unsigned long)instances[i]->devid);
+
+                                        printf("  Raw capacity:    %lu bytes\n",
+                                               erasesize * neraseblocks);
+
+                                        printf("  Manifest:        %s\n",
+                                               instances[i]->using_default_manifest ?
+                                               "DEFAULT" : "BOARD");
+
+                                        printf("  Requested parts: %u\n",
+                                               instances[i]->n_partitions_requested);
+
+                                        printf("  Config result:   %d\n",
+                                               instances[i]->config_result);
+
+                                        if (instances[i]->partition_block_counts != nullptr &&
+					    instances[i]->partition_names != nullptr) {
+					    for (unsigned p = 0;
+					         p < instances[i]->n_partitions_requested;
+					         p++) {
+
+					        int blocks =
+					            instances[i]->partition_block_counts[p];
+
+					        printf("  Requested partition %u:\n", p);
+
+					        printf("    Name:   %s\n",
+					               instances[i]->partition_names[p] ?
+					               instances[i]->partition_names[p] :
+					               "(null)");
+
+					        printf("    Blocks: %d\n", blocks);
+
+					        printf("    Bytes:  %lu\n",
+					               (unsigned long)blocks * blocksize);
+					    }
+					}
+
+					printf("  -----------------------\n\n");
 
 					unsigned int  totalnblocks = 0;
 					unsigned int  totalpartsize = 0;

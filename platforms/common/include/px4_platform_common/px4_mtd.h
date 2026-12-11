@@ -47,6 +47,10 @@ typedef struct {
 	struct mtd_dev_s **part_dev;
 	uint32_t         devid;
 	unsigned         n_partitions_current;
+        // DiagFRAM01A: Retain initialization diagnostics.
+        unsigned         n_partitions_requested;
+        int              config_result;
+        uint8_t          using_default_manifest;
 } mtd_instance_s;
 
 /*

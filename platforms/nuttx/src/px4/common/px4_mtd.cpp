@@ -193,15 +193,29 @@ int px4_mtd_get_geometry(const mtd_instance_s *instance, unsigned long *blocksiz
 	*blocksize = geo.blocksize;
 	*erasesize = geo.erasesize;
 	*neraseblocks = geo.neraseblocks;
+// DiagFRAM01: Prevent division by zero
+// before partitions have been registered.
+
+*blkpererase = geo.erasesize / geo.blocksize;
+
+unsigned int divisor =
+    instance->n_partitions_current > 0 ?
+    instance->n_partitions_current : 1;
+
+*nblocks = (geo.neraseblocks / divisor)
+            * *blkpererase;
+
+*partsize = *nblocks * geo.blocksize;
+
 
 	/* Determine the size of each partition.  Make each partition an even
 	 * multiple of the erase block size (perhaps not using some space at the
 	 * end of the FLASH).
 	 */
 
-	*blkpererase = geo.erasesize / geo.blocksize;
-	*nblocks     = (geo.neraseblocks / instance->n_partitions_current) * *blkpererase;
-	*partsize    = *nblocks * geo.blocksize;
+	//*blkpererase = geo.erasesize / geo.blocksize;
+	//*nblocks     = (geo.neraseblocks / instance->n_partitions_current) * *blkpererase;
+	//*partsize    = *nblocks * geo.blocksize;
 
 	return ret;
 }
@@ -280,6 +294,8 @@ int px4_mtd_config(const px4_mtd_manifest_t *mft_mtd)
 	int rv = -EINVAL;
 
 	const px4_mtd_manifest_t *mtd_list = mft_mtd ? mft_mtd : &default_mtd_config;
+        PX4_INFO("FRAM DIAG: manifest=%s",
+         mft_mtd ? "BOARD" : "DEFAULT");
 
 	if (mtd_list == nullptr) {
 		PX4_ERR("Invalid mtd configuration!");
@@ -314,6 +330,10 @@ memoryout:
 		instances[i]->devid = mtd_list->entries[num_entry]->device->devid;
 		instances[i]->mtd_dev = nullptr;
 		instances[i]->n_partitions_current = 0;
+                instances[i]->n_partitions_requested = nparts;
+                instances[i]->config_result = 0;
+                instances[i]->using_default_manifest = (mft_mtd == nullptr);
+
 
 		rv = -ENOMEM;
 		instances[i]->part_dev = new FAR struct mtd_dev_s *[nparts];
@@ -378,6 +398,15 @@ memoryout:
 		if (rv != 0) {
 			goto errout;
 		}
+                PX4_INFO("FRAM DIAG: block=%lu erase=%lu count=%lu",
+                         blocksize, erasesize, neraseblocks);
+
+                PX4_INFO("FRAM DIAG: capacity=%lu bytes",
+                         erasesize * neraseblocks);
+
+                PX4_INFO("FRAM DIAG: requested partitions=%u",
+                         (unsigned)nparts);
+
 
 		/* Now create MTD FLASH partitions */
 
@@ -389,12 +418,20 @@ memoryout:
 		for (offset = 0, part = 0; rv == 0 && part < nparts; offset += instances[i]->partition_block_counts[part], part++) {
 
 			/* Create the partition */
+                         PX4_INFO("FRAM DIAG: partition=%u path=%s",
+                                  part,
+                                  instances[i]->partition_names[part]);
+
+                         PX4_INFO("FRAM DIAG: offset=%lu blocks=%u",
+                                  offset,
+                                  (unsigned)instances[i]->partition_block_counts[part]);
+
 
 			instances[i]->part_dev[part] = mtd_partition(instances[i]->mtd_dev, offset, instances[i]->partition_block_counts[part]);
 
 			if (instances[i]->part_dev[part] == nullptr) {
 				PX4_ERR("mtd_partition failed. offset=%lu nblocks=%u",
-					offset, nblocks);
+					offset, (unsigned)instances[i]->partition_block_counts[part]);
 				rv = -ENOSPC;
 				goto errout;
 			}
@@ -425,7 +462,7 @@ memoryout:
 		}
 
 errout:
-
+                instances[i]->config_result = rv;
 		if (rv < 0) {
 			PX4_ERR("mtd failure: %d bus %" PRId32 " address %" PRId32 " class %d",
 				rv,
