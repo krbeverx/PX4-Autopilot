@@ -86,7 +86,7 @@ static int mtd_status(void)
 
 	if (instances) {
 		for (unsigned int i = 0; i < num_instances; ++i) {
-			if (instances[i]->mtd_dev) {
+			if (instances[i] != nullptr && instances[i]->mtd_dev) {
 
 				unsigned long blocksize;
 				unsigned long erasesize;
@@ -124,6 +124,10 @@ static int mtd_status(void)
 
                                         printf("  Config result:   %d\n",
                                                instances[i]->config_result);
+
+					printf("  Raw isolation:   %s\n",
+					       instances[i]->raw_isolated ?
+					       "ACTIVE" : "INACTIVE");
 
                                         if (instances[i]->partition_block_counts != nullptr &&
 					    instances[i]->partition_names != nullptr) {
@@ -699,6 +703,35 @@ int mtd_main(int argc, char *argv[])
                         PX4_ERR("Invalid MTD instance");
                         return 1;
                 }
+
+#if defined(PX4_DIAG_FRAM_WRITETEST)
+
+    // DiagFRAM06A: Read-only command allowlist.
+    const char *cmd = argv[myoptind];
+
+    if (strcmp(cmd, "status") != 0 &&
+        strcmp(cmd, "stats") != 0 &&
+        strcmp(cmd, "verify") != 0) {
+
+        PX4_ERR("FRAM DIAG: Command prohibited");
+        return 1;
+    }
+
+    // Status remains available for troubleshooting
+    // even if raw isolation has failed.
+    if (strcmp(cmd, "status") != 0) {
+
+        if (instances[instance]->raw_isolated != 1 ||
+            instances[instance]->config_result != 0 ||
+            instances[instance]->n_partitions_current != 0 ||
+            instances[instance]->mtd_dev == nullptr) {
+
+            PX4_ERR("FRAM DIAG: Raw isolation not established");
+            return 1;
+        }
+    }
+
+#endif
 
 #if !defined(CONSTRAINED_FLASH)
 

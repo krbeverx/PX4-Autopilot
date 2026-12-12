@@ -306,6 +306,17 @@ int px4_mtd_config(const px4_mtd_manifest_t *mft_mtd)
 		return 0;
 	}
 
+	#if defined(PX4_DIAG_FRAM_WRITETEST)
+	    // Only permit the known default FRAM manifest.
+	    if (mft_mtd != nullptr ||
+	        mtd_list->nconfigs != 1 ||
+	        num_instances != 0) {
+
+	        PX4_ERR("FRAM DIAG: Manifest rejected");
+	        return -EINVAL;
+	    }
+	#endif
+
 	rv = -ENOMEM;
 	uint8_t total_new_instances = mtd_list->nconfigs + num_instances;
 
@@ -333,6 +344,7 @@ memoryout:
                 instances[i]->n_partitions_requested = nparts;
                 instances[i]->config_result = 0;
                 instances[i]->using_default_manifest = (mft_mtd == nullptr);
+                instances[i]->raw_isolated = 0;
 
 
 		rv = -ENOMEM;
@@ -398,6 +410,7 @@ memoryout:
 		if (rv != 0) {
 			goto errout;
 		}
+
                 PX4_INFO("FRAM DIAG: block=%lu erase=%lu count=%lu",
                          blocksize, erasesize, neraseblocks);
 
@@ -407,6 +420,33 @@ memoryout:
                 PX4_INFO("FRAM DIAG: requested partitions=%u",
                          (unsigned)nparts);
 
+		#if defined(PX4_DIAG_FRAM_WRITETEST)
+		        // DiagFRAM06A: Isolate physical FRAM before
+		        // creating partition, FTL or BCH interfaces.
+
+		        if (mtd_list->entries[num_entry]->device->bus_type
+		            != px4_mft_device_t::SPI ||
+		            instances[i]->devid != SPIDEV_FLASH(0) ||
+		            instances[i]->mtd_dev == nullptr ||
+		            blocksize != 32 ||
+		            erasesize != 32 ||
+		            neraseblocks != 512 ||
+		            instances[i]->n_partitions_current != 0) {
+
+		                PX4_ERR("FRAM DIAG: Isolation rejected");
+		                rv = -EINVAL;
+		                goto errout;
+		        }
+
+		        instances[i]->raw_isolated = 1;
+		        instances[i]->config_result = 0;
+
+		        PX4_WARN("FRAM DIAG: RAW ISOLATION ACTIVE");
+		        PX4_WARN("FRAM DIAG: FTL/BCH registration bypassed");
+
+		        rv = 0;
+		        continue;
+		#endif
 
 		/* Now create MTD FLASH partitions */
 

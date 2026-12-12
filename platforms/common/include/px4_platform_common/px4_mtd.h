@@ -51,6 +51,7 @@ typedef struct {
         unsigned         n_partitions_requested;
         int              config_result;
         uint8_t          using_default_manifest;
+        uint8_t          raw_isolated;
 } mtd_instance_s;
 
 /*

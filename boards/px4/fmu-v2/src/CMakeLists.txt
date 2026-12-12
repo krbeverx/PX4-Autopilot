@@ -50,3 +50,9 @@ target_link_libraries(drivers_board
 		nuttx_drivers # sdio
 		px4_layer
 )
+
+# DiagFRAM06A: Preserve board reset GPIO protection
+# without requiring the PWM_OUT driver.
+if("${PX4_BOARD_LABEL}" STREQUAL "framdiag")
+    target_link_libraries(drivers_board PRIVATE arch_io_pins)
+endif()

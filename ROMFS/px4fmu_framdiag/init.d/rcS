@@ -1,0 +1,27 @@
+#!/bin/sh
+#
+# DiagFRAM06A - Isolated FRAM diagnostics
+# Bench diagnostic firmware only.
+#
+
+set +e
+
+echo "================================"
+echo "DiagFRAM06A"
+echo "RAW FRAM ISOLATION"
+echo "BENCH DIAGNOSTIC FIRMWARE ONLY"
+echo "================================"
+
+ver all
+mtd status
+mtd stats
+mtd verify
+
+echo "================================"
+echo "Diagnostic startup complete"
+echo "Starting USB diagnostic console"
+echo "================================"
+
+sercon
+sleep 2
+nshterm /dev/ttyACM0 &

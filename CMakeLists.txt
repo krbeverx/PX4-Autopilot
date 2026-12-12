@@ -181,6 +181,14 @@ endif()
 
 include(px4_config)
 include(kconfig)
+
+# DiagFRAM06: Isolated FRAM diagnostic firmware
+if("${PX4_BOARD}" STREQUAL "px4_fmu-v2"
+   AND "${PX4_BOARD_LABEL}" STREQUAL "framdiag")
+    add_compile_definitions(PX4_DIAG_FRAM_WRITETEST)
+    message(STATUS "DiagFRAM06: RAW FRAM ISOLATION ENABLED")
+endif()
+
 message(STATUS "PX4 config: ${PX4_CONFIG}")
 message(STATUS "PX4 platform: ${PX4_PLATFORM}")
 
