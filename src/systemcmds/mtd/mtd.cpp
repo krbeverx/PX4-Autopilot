@@ -64,6 +64,7 @@
 #include <nuttx/fs/nxffs.h>
 #include <nuttx/fs/ioctl.h>
 #include <nuttx/drivers/drivers.h>
+#include <nuttx/mtd/ramtron.h>
 #include <crc32.h>
 
 #include <arch/board/board.h>
@@ -391,26 +392,87 @@ static int mtd_verify(const mtd_instance_s &instance)
     return passed ? 0 : 1;
 }
 
+static int mtd_stats(const mtd_instance_s &instance)
+{
+    struct mtd_dev_s *dev = instance.mtd_dev;
+
+    if (dev == nullptr || dev->ioctl == nullptr) {
+        PX4_ERR("MTD device unavailable");
+        return 1;
+    }
+
+    struct ramtron_stats_s stats {};
+
+    int ret = dev->ioctl(
+        dev,
+        MTDIOC_RAMTRON_STATS,
+        (unsigned long)((uintptr_t)&stats));
+
+    if (ret != 0) {
+        PX4_ERR("RAMTRON stats failed: %d", ret);
+        return 1;
+    }
+
+    printf("\nRAMTRON Driver Statistics\n");
+    printf("-------------------------\n");
+
+    printf("Block reads:\n");
+    printf("  Calls:           %" PRIu32 "\n",
+           stats.bread_calls);
+    printf("  Blocks:          %" PRIu32 "\n",
+           stats.bread_blocks);
+
+    printf("\nBlock writes:\n");
+    printf("  Calls:           %" PRIu32 "\n",
+           stats.bwrite_calls);
+    printf("  Blocks:          %" PRIu32 "\n",
+           stats.bwrite_blocks);
+    printf("  Single calls:    %" PRIu32 "\n",
+           stats.bwrite_single_calls);
+    printf("  Multi calls:     %" PRIu32 "\n",
+           stats.bwrite_multi_calls);
+    printf("  Maximum blocks:  %" PRIu32 "\n",
+           stats.bwrite_max_blocks);
+
+    printf("\nByte reads (includes block reads):\n");
+    printf("  Calls:           %" PRIu32 "\n",
+           stats.read_calls);
+    printf("  Bytes:           %" PRIu32 "\n",
+           stats.read_bytes);
+
+    printf("\nLogical erases:\n");
+    printf("  Calls:           %" PRIu32 "\n",
+           stats.erase_calls);
+    printf("  Blocks:          %" PRIu32 "\n",
+           stats.erase_blocks);
+
+    printf("\n");
+
+    return 0;
+}
+
 static void print_usage()
 {
 #if !defined(CONSTRAINED_FLASH)
 
-	PRINT_MODULE_DESCRIPTION("Utility to mount and test partitions (based on FRAM/EEPROM storage as defined by the board)");
+        PRINT_MODULE_DESCRIPTION("Utility to mount and test partitions (based on FRAM/EEPROM storage as defined by the board)");
 
-	PRINT_MODULE_USAGE_NAME("mtd", "command");
-	PRINT_MODULE_USAGE_COMMAND_DESCR("status", "Print status information");
-	PRINT_MODULE_USAGE_COMMAND_DESCR("readtest", "Perform read test");
-	PRINT_MODULE_USAGE_COMMAND_DESCR("rwtest", "Perform read-write test");
+        PRINT_MODULE_USAGE_NAME("mtd", "command");
+        PRINT_MODULE_USAGE_COMMAND_DESCR("status", "Print status information");
+        PRINT_MODULE_USAGE_COMMAND_DESCR("verify", "Perform read-only FRAM verification");
+        PRINT_MODULE_USAGE_COMMAND_DESCR("stats", "Print RAMTRON driver statistics");
+        PRINT_MODULE_USAGE_COMMAND_DESCR("readtest", "Perform read test");
+        PRINT_MODULE_USAGE_COMMAND_DESCR("rwtest", "Perform read-write test");
 
-	PRINT_MODULE_USAGE_COMMAND_DESCR("erase", "Erase partition(s)");
-	PRINT_MODULE_USAGE_PARAM_COMMENT("The commands 'readtest' and 'rwtest' have an optional instance index:");
-	PRINT_MODULE_USAGE_PARAM_INT('i', 0, 0, 1, "storage index (if the board has multiple storages)", true);
+        PRINT_MODULE_USAGE_COMMAND_DESCR("erase", "Erase partition(s)");
+        PRINT_MODULE_USAGE_PARAM_COMMENT("The commands 'readtest' and 'rwtest' have an optional instance index:");
+        PRINT_MODULE_USAGE_PARAM_INT('i', 0, 0, 1, "storage index (if the board has multiple storages)", true);
 
-	PRINT_MODULE_USAGE_PARAM_COMMENT("The commands 'readtest', 'rwtest' and 'erase' have an optional parameter:");
-	PRINT_MODULE_USAGE_ARG("<partition_name1> [<partition_name2> ...]",
-			       "Partition names (eg. /fs/mtd_params), use system default if not provided", true);
+        PRINT_MODULE_USAGE_PARAM_COMMENT("The commands 'readtest', 'rwtest' and 'erase' have an optional parameter:");
+        PRINT_MODULE_USAGE_ARG("<partition_name1> [<partition_name2> ...]",
+                               "Partition names (eg. /fs/mtd_params), use system default if not provided", true);
 #else
-    printf("mtd status | verify\n");
+        printf("mtd status | verify | stats\n");
 #endif
 }
 
@@ -618,52 +680,55 @@ int mtd_main(int argc, char *argv[])
 			break;
 		}
 	}
+        if (myoptind < argc) {
+                unsigned int num_instances;
+                mtd_instance_s **instances =
+                        px4_mtd_get_instances(&num_instances);
 
-	if (myoptind < argc) {
-		unsigned int num_instances;
-		mtd_instance_s **instances = px4_mtd_get_instances(&num_instances);
+                if (instances == nullptr) {
+                        PX4_ERR("Driver not running");
+                        return -1;
+                }
 
-		if (instances == nullptr) {
-			PX4_ERR("Driver not running");
-			return -1;
-		}
+                if (instance < 0 || (unsigned)instance >= num_instances) {
+                        PX4_ERR("invalid instance");
+                        return -1;
+                }
 
-		if (instance < 0 || (unsigned) instance >= num_instances) {
-			PX4_ERR("invalid instance");
-			return -1;
-		}
+                if (instances[instance] == nullptr) {
+                        PX4_ERR("Invalid MTD instance");
+                        return 1;
+                }
 
 #if !defined(CONSTRAINED_FLASH)
 
-		if (!strcmp(argv[myoptind], "readtest")) {
-			return mtd_readtest(*instances[instance]);
-		}
+                if (!strcmp(argv[myoptind], "readtest")) {
+                        return mtd_readtest(*instances[instance]);
+                }
 
-		if (!strcmp(argv[myoptind], "rwtest")) {
-			return mtd_rwtest(*instances[instance]);
-		}
+                if (!strcmp(argv[myoptind], "rwtest")) {
+                        return mtd_rwtest(*instances[instance]);
+                }
 
 #endif
 
-		if (!strcmp(argv[myoptind], "status")) {
-			return mtd_status();
-		}
+                if (!strcmp(argv[myoptind], "status")) {
+                        return mtd_status();
+                }
 
-		if (!strcmp(argv[myoptind], "verify")) {
+                if (!strcmp(argv[myoptind], "verify")) {
+                        return mtd_verify(*instances[instance]);
+                }
 
-            if (instances[instance] == nullptr) {
-                PX4_ERR("Invalid MTD instance");
-                return 1;
-            }
+                if (!strcmp(argv[myoptind], "stats")) {
+                        return mtd_stats(*instances[instance]);
+                }
 
-            return mtd_verify(*instances[instance]);
+                if (!strcmp(argv[myoptind], "erase")) {
+                        return mtd_erase(*instances[instance]);
+                }
         }
 
-        if (!strcmp(argv[myoptind],  "erase")) {
-			return mtd_erase(*instances[instance]);
-		}
-	}
-
-	print_usage();
-	return 1;
+        print_usage();
+        return 1;
 }
