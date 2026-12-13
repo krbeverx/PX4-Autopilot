@@ -7,7 +7,7 @@
 set +e
 
 echo "================================"
-echo "DiagFRAM06C1A-R1"
+echo "DiagFRAM06C1B-1"
 echo "RAW FRAM ISOLATION"
 echo "BENCH DIAGNOSTIC FIRMWARE ONLY"
 echo "================================"

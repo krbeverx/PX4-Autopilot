@@ -582,11 +582,15 @@ static uint8_t restore_bitmap[RESTORE_BLOCK_COUNT / 8];
 
 static unsigned restore_received = 0;
 static uint32_t restore_crc = 0;
+static constexpr unsigned RESTORE_TOKEN_LENGTH = 32;
+
+static char restore_token[RESTORE_TOKEN_LENGTH + 1] {};
 
 static void restore_reset()
 {
     memset(restore_image, 0, sizeof(restore_image));
     memset(restore_bitmap, 0, sizeof(restore_bitmap));
+    memset(restore_token, 0, sizeof(restore_token));
 
     restore_received = 0;
     restore_crc = 0;
@@ -698,12 +702,55 @@ static bool restore_parse_index(
     return true;
 }
 
+static bool restore_token_valid(const char *token)
+{
+    if (token == nullptr ||
+        strlen(token) != RESTORE_TOKEN_LENGTH) {
+
+        return false;
+    }
+
+    for (unsigned i = 0;
+         i < RESTORE_TOKEN_LENGTH; i++) {
+
+        const char c = token[i];
+
+        if (!((c >= '0' && c <= '9') ||
+              (c >= 'a' && c <= 'f'))) {
+
+            return false;
+        }
+    }
+
+    return true;
+}
+
+static bool restore_token_matches(const char *token)
+{
+    return restore_state != RestoreState::Idle &&
+           restore_token_valid(token) &&
+           strcmp(token, restore_token) == 0;
+}
+
+static int restore_reject(const char *reason)
+{
+    printf("RESTORE_REJECTED: %s\n", reason);
+
+    printf("RESTORE_STATE=%s\n",
+           restore_state_name());
+
+    printf("WRITE_ENABLED=0\n");
+
+    return 1;
+}
+
 static int restore_fail(const char *reason)
 {
     restore_reset();
 
     printf("RESTORE_ERROR: %s\n", reason);
     printf("RESTORE_STATE=IDLE\n");
+    printf("WRITE_ENABLED=0\n");
 
     return 1;
 }
@@ -720,23 +767,56 @@ static int mtd_restore(
         return 1;
     }
 
-    if (!restore_geometry_valid(instance)) {
-        return restore_fail("Invalid raw geometry");
-    }
-
     if (argc < 1) {
-        return restore_fail("Missing subcommand");
+        return restore_reject("Missing subcommand");
     }
 
     const char *cmd = argv[0];
 
+    const bool is_begin = strcmp(cmd, "begin") == 0;
+    const bool is_status = strcmp(cmd, "status") == 0;
+
+    // All other commands require ownership.
+    if (!is_begin && !is_status) {
+
+        if (argc < 2) {
+            return restore_reject("Missing session token");
+        }
+
+        if (!restore_token_matches(argv[1])) {
+            return restore_reject("Invalid session token");
+        }
+    }
+
+    if (!restore_geometry_valid(instance)) {
+
+        if (!is_begin && !is_status) {
+            return restore_fail("Invalid raw geometry");
+        }
+
+        return restore_reject("Invalid raw geometry");
+    }
+
     if (!strcmp(cmd, "begin")) {
 
-        if (argc != 1) {
-            return restore_fail("Invalid begin arguments");
+        if (argc != 2) {
+            return restore_reject("Invalid begin arguments");
+        }
+
+        if (!restore_token_valid(argv[1])) {
+            return restore_reject("Invalid session token");
+        }
+
+        if (restore_state != RestoreState::Idle) {
+            return restore_reject("Session already active");
         }
 
         restore_reset();
+
+        memcpy(restore_token,
+               argv[1],
+               RESTORE_TOKEN_LENGTH + 1);
+
         restore_state = RestoreState::Receiving;
 
         printf("RESTORE_BEGIN\n");
@@ -750,13 +830,15 @@ static int mtd_restore(
 
     if (!strcmp(cmd, "abort")) {
 
-        if (argc != 1) {
+        if (argc != 2) {
             return restore_fail("Invalid abort arguments");
         }
 
         restore_reset();
 
         printf("RESTORE_ABORTED\n");
+        printf("RESTORE_STATE=IDLE\n");
+        printf("WRITE_ENABLED=0\n");
 
         return 0;
     }
@@ -764,7 +846,7 @@ static int mtd_restore(
     if (!strcmp(cmd, "status")) {
 
         if (argc != 1) {
-            return restore_fail("Invalid status arguments");
+            return restore_reject("Invalid status arguments");
         }
 
         printf("RESTORE_STATE=%s\n",
@@ -779,6 +861,9 @@ static int mtd_restore(
         printf("CRC32=%08lx\n",
                (unsigned long)restore_crc);
 
+        printf("SESSION_ACTIVE=%u\n",
+               restore_state != RestoreState::Idle ? 1U : 0U);
+
         printf("WRITE_ENABLED=0\n");
 
         return 0;
@@ -786,7 +871,7 @@ static int mtd_restore(
 
     if (!strcmp(cmd, "block")) {
 
-        if (argc != 3) {
+        if (argc != 4) {
             return restore_fail("Invalid block arguments");
         }
 
@@ -796,11 +881,11 @@ static int mtd_restore(
 
         unsigned index;
 
-        if (!restore_parse_index(argv[1], index)) {
+        if (!restore_parse_index(argv[2], index)) {
             return restore_fail("Invalid block index");
         }
 
-        if (strlen(argv[2]) != RESTORE_BLOCK_SIZE * 2) {
+        if (strlen(argv[3]) != RESTORE_BLOCK_SIZE * 2) {
             return restore_fail("Invalid block length");
         }
 
@@ -815,8 +900,8 @@ static int mtd_restore(
 
         for (unsigned i = 0; i < RESTORE_BLOCK_SIZE; i++) {
 
-            int high = restore_hex_digit(argv[2][i * 2]);
-            int low = restore_hex_digit(argv[2][i * 2 + 1]);
+            int high = restore_hex_digit(argv[3][i * 2]);
+            int low = restore_hex_digit(argv[3][i * 2 + 1]);
 
             if (high < 0 || low < 0) {
                 return restore_fail("Invalid hexadecimal");
@@ -838,7 +923,7 @@ static int mtd_restore(
 
     if (!strcmp(cmd, "validate")) {
 
-        if (argc != 1) {
+        if (argc != 2) {
             return restore_fail("Invalid validate arguments");
         }
 
@@ -1295,7 +1380,7 @@ int mtd_main(int argc, char *argv[])
                 return 1;
             }
 
-            return restore_fail(
+            return restore_reject(
                 "Use mtd restore without options");
         }
 
