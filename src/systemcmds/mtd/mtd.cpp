@@ -58,6 +58,7 @@
 #include <sys/mount.h>
 #include <sys/ioctl.h>
 #include <sys/stat.h>
+#include <pthread.h>
 
 #include <nuttx/spi/spi.h>
 #include <nuttx/mtd/mtd.h>
@@ -522,8 +523,370 @@ static int mtd_dump(const mtd_instance_s &instance)
     return 0;
 }
 
-#endif // PX4_DIAG_FRAM_WRITETEST
 
+/*
+ * DiagFRAM06C1A
+ * Non-destructive FRAM restoration staging.
+ * No physical FRAM writes are implemented.
+ */
+
+static constexpr unsigned RESTORE_BLOCK_SIZE = 32;
+static constexpr unsigned RESTORE_BLOCK_COUNT = 512;
+static constexpr unsigned RESTORE_CAPACITY =
+    RESTORE_BLOCK_SIZE * RESTORE_BLOCK_COUNT;
+
+static constexpr uint32_t RESTORE_EXPECTED_CRC =
+    0x1f40fa9eUL;
+
+enum class RestoreState : uint8_t {
+    Idle,
+    Receiving,
+    Validated
+};
+
+static pthread_mutex_t restore_mutex =
+    PTHREAD_MUTEX_INITIALIZER;
+
+class RestoreLock
+{
+public:
+    RestoreLock()
+        : _locked(pthread_mutex_lock(&restore_mutex) == 0)
+    {
+    }
+
+    ~RestoreLock()
+    {
+        if (_locked) {
+            pthread_mutex_unlock(&restore_mutex);
+        }
+    }
+
+    bool locked() const
+    {
+        return _locked;
+    }
+
+    RestoreLock(const RestoreLock &) = delete;
+    RestoreLock &operator=(const RestoreLock &) = delete;
+
+private:
+    bool _locked;
+};
+
+static RestoreState restore_state = RestoreState::Idle;
+
+static uint8_t restore_image[RESTORE_CAPACITY];
+
+static uint8_t restore_bitmap[RESTORE_BLOCK_COUNT / 8];
+
+static unsigned restore_received = 0;
+static uint32_t restore_crc = 0;
+
+static void restore_reset()
+{
+    memset(restore_image, 0, sizeof(restore_image));
+    memset(restore_bitmap, 0, sizeof(restore_bitmap));
+
+    restore_received = 0;
+    restore_crc = 0;
+    restore_state = RestoreState::Idle;
+}
+
+static const char *restore_state_name()
+{
+    switch (restore_state) {
+    case RestoreState::Idle:
+        return "IDLE";
+
+    case RestoreState::Receiving:
+        return "RECEIVING";
+
+    case RestoreState::Validated:
+        return "VALIDATED";
+    }
+
+    return "UNKNOWN";
+}
+
+static bool restore_geometry_valid(
+    const mtd_instance_s &instance)
+{
+    struct mtd_dev_s *dev = instance.mtd_dev;
+
+    if (instance.raw_isolated != 1 ||
+        instance.config_result != 0 ||
+        instance.n_partitions_current != 0 ||
+        dev == nullptr ||
+        dev->ioctl == nullptr) {
+
+        return false;
+    }
+
+    struct mtd_geometry_s geo {};
+
+    int ret = dev->ioctl(
+        dev,
+        MTDIOC_GEOMETRY,
+        (unsigned long)((uintptr_t)&geo));
+
+    if (ret != 0 ||
+        geo.blocksize != RESTORE_BLOCK_SIZE ||
+        geo.erasesize != RESTORE_BLOCK_SIZE ||
+        geo.neraseblocks != RESTORE_BLOCK_COUNT) {
+
+        return false;
+    }
+
+    struct partition_info_s info {};
+
+    ret = dev->ioctl(
+        dev,
+        BIOC_PARTINFO,
+        (unsigned long)((uintptr_t)&info));
+
+    return ret == 0 &&
+           info.sectorsize == RESTORE_BLOCK_SIZE &&
+           info.numsectors == RESTORE_BLOCK_COUNT &&
+           info.startsector == 0;
+}
+
+static int restore_hex_digit(char c)
+{
+    if (c >= '0' && c <= '9') {
+        return c - '0';
+    }
+
+    if (c >= 'a' && c <= 'f') {
+        return c - 'a' + 10;
+    }
+
+    if (c >= 'A' && c <= 'F') {
+        return c - 'A' + 10;
+    }
+
+    return -1;
+}
+
+static bool restore_parse_index(
+    const char *text,
+    unsigned &index)
+{
+    if (text == nullptr || *text == '\0' ||
+        strlen(text) > 4) {
+        return false;
+    }
+
+    unsigned value = 0;
+
+    while (*text != '\0') {
+
+        if (*text < '0' || *text > '9') {
+            return false;
+        }
+
+        value = value * 10 + (*text - '0');
+
+        if (value >= RESTORE_BLOCK_COUNT) {
+            return false;
+        }
+
+        text++;
+    }
+
+    index = value;
+    return true;
+}
+
+static int restore_fail(const char *reason)
+{
+    restore_reset();
+
+    printf("RESTORE_ERROR: %s\n", reason);
+    printf("RESTORE_STATE=IDLE\n");
+
+    return 1;
+}
+
+static int mtd_restore(
+    const mtd_instance_s &instance,
+    int argc,
+    char *argv[])
+{
+    RestoreLock lock;
+
+    if (!lock.locked()) {
+        PX4_ERR("FRAM RESTORE: Mutex acquisition failed");
+        return 1;
+    }
+
+    if (!restore_geometry_valid(instance)) {
+        return restore_fail("Invalid raw geometry");
+    }
+
+    if (argc < 1) {
+        return restore_fail("Missing subcommand");
+    }
+
+    const char *cmd = argv[0];
+
+    if (!strcmp(cmd, "begin")) {
+
+        if (argc != 1) {
+            return restore_fail("Invalid begin arguments");
+        }
+
+        restore_reset();
+        restore_state = RestoreState::Receiving;
+
+        printf("RESTORE_BEGIN\n");
+        printf("BLOCK_SIZE=%u\n", RESTORE_BLOCK_SIZE);
+        printf("BLOCK_COUNT=%u\n", RESTORE_BLOCK_COUNT);
+        printf("CAPACITY=%u\n", RESTORE_CAPACITY);
+        printf("WRITE_ENABLED=0\n");
+
+        return 0;
+    }
+
+    if (!strcmp(cmd, "abort")) {
+
+        if (argc != 1) {
+            return restore_fail("Invalid abort arguments");
+        }
+
+        restore_reset();
+
+        printf("RESTORE_ABORTED\n");
+
+        return 0;
+    }
+
+    if (!strcmp(cmd, "status")) {
+
+        if (argc != 1) {
+            return restore_fail("Invalid status arguments");
+        }
+
+        printf("RESTORE_STATE=%s\n",
+               restore_state_name());
+
+        printf("BLOCKS_RECEIVED=%u\n",
+               restore_received);
+
+        printf("BLOCKS_REQUIRED=%u\n",
+               RESTORE_BLOCK_COUNT);
+
+        printf("CRC32=%08lx\n",
+               (unsigned long)restore_crc);
+
+        printf("WRITE_ENABLED=0\n");
+
+        return 0;
+    }
+
+    if (!strcmp(cmd, "block")) {
+
+        if (argc != 3) {
+            return restore_fail("Invalid block arguments");
+        }
+
+        if (restore_state != RestoreState::Receiving) {
+            return restore_fail("Not receiving");
+        }
+
+        unsigned index;
+
+        if (!restore_parse_index(argv[1], index)) {
+            return restore_fail("Invalid block index");
+        }
+
+        if (strlen(argv[2]) != RESTORE_BLOCK_SIZE * 2) {
+            return restore_fail("Invalid block length");
+        }
+
+        unsigned byte_index = index / 8;
+        uint8_t mask = (uint8_t)(1U << (index % 8));
+
+        if (restore_bitmap[byte_index] & mask) {
+            return restore_fail("Duplicate block");
+        }
+
+        uint8_t data[RESTORE_BLOCK_SIZE];
+
+        for (unsigned i = 0; i < RESTORE_BLOCK_SIZE; i++) {
+
+            int high = restore_hex_digit(argv[2][i * 2]);
+            int low = restore_hex_digit(argv[2][i * 2 + 1]);
+
+            if (high < 0 || low < 0) {
+                return restore_fail("Invalid hexadecimal");
+            }
+
+            data[i] = (uint8_t)((high << 4) | low);
+        }
+
+        memcpy(&restore_image[index * RESTORE_BLOCK_SIZE],
+               data, RESTORE_BLOCK_SIZE);
+
+        restore_bitmap[byte_index] |= mask;
+        restore_received++;
+
+        printf("RESTORE_ACK=%04u\n", index);
+
+        return 0;
+    }
+
+    if (!strcmp(cmd, "validate")) {
+
+        if (argc != 1) {
+            return restore_fail("Invalid validate arguments");
+        }
+
+        if (restore_state != RestoreState::Receiving) {
+            return restore_fail("Not receiving");
+        }
+
+        if (restore_received != RESTORE_BLOCK_COUNT) {
+            return restore_fail("Incomplete image");
+        }
+
+        for (unsigned i = 0;
+             i < sizeof(restore_bitmap); i++) {
+
+            if (restore_bitmap[i] != 0xFF) {
+                return restore_fail("Missing blocks");
+            }
+        }
+
+        restore_crc = crc32part(
+            restore_image,
+            RESTORE_CAPACITY,
+            0);
+
+        if (restore_crc != RESTORE_EXPECTED_CRC) {
+
+            printf("RECEIVED_CRC32=%08lx\n",
+                   (unsigned long)restore_crc);
+
+            return restore_fail("CRC32 mismatch");
+        }
+
+        restore_state = RestoreState::Validated;
+
+        printf("RESTORE_VALIDATED\n");
+        printf("CAPACITY=%u\n", RESTORE_CAPACITY);
+        printf("CRC32=%08lx\n",
+               (unsigned long)restore_crc);
+
+        printf("WRITE_ENABLED=0\n");
+
+        return 0;
+    }
+
+    return restore_fail("Unsupported subcommand");
+}
+
+#endif // PX4_DIAG_FRAM_WRITETEST
 
 static int mtd_stats(const mtd_instance_s &instance)
 {
@@ -607,12 +970,13 @@ static void print_usage()
 #else
 
 #if defined(PX4_DIAG_FRAM_WRITETEST)
-    printf("mtd status | verify | stats | dump\n");
+    printf("mtd status | verify | stats | dump | restore\n");
 #else
     printf("mtd status | verify | stats\n");
 #endif
 
 #endif
+
 }
 
 int mtd_erase(mtd_instance_s &instance)
@@ -798,46 +1162,67 @@ int mtd_rwtest(const mtd_instance_s &instance)
 	printf("rwtest OK\n");
 	return 0;
 }
+
 #endif
 
 int mtd_main(int argc, char *argv[])
 {
-	int myoptind = 1;
-	const char *myoptarg = nullptr;
-	int ch;
-	int instance = 0;
+    int myoptind = 1;
+    const char *myoptarg = nullptr;
+    int ch;
+    int instance = 0;
 
-	while ((ch = px4_getopt(argc, argv, "i:", &myoptind, &myoptarg)) != EOF) {
-		switch (ch) {
-		case 'i':
-			instance = atoi(myoptarg);
-			break;
+#if defined(PX4_DIAG_FRAM_WRITETEST)
 
-		default:
-			print_usage();
-			return -1;
-			break;
-		}
-	}
-        if (myoptind < argc) {
-                unsigned int num_instances;
-                mtd_instance_s **instances =
-                        px4_mtd_get_instances(&num_instances);
+    // Restoration arguments must not be reordered
+    // or interpreted as general MTD options.
+    const bool direct_restore =
+        argc > 1 &&
+        strcmp(argv[1], "restore") == 0;
 
-                if (instances == nullptr) {
-                        PX4_ERR("Driver not running");
-                        return -1;
-                }
+    if (!direct_restore) {
 
-                if (instance < 0 || (unsigned)instance >= num_instances) {
-                        PX4_ERR("invalid instance");
-                        return -1;
-                }
+#endif
 
-                if (instances[instance] == nullptr) {
-                        PX4_ERR("Invalid MTD instance");
-                        return 1;
-                }
+        while ((ch = px4_getopt(
+                    argc, argv, "i:",
+                    &myoptind, &myoptarg)) != EOF) {
+
+            switch (ch) {
+            case 'i':
+                instance = atoi(myoptarg);
+                break;
+
+            default:
+                print_usage();
+                return -1;
+            }
+        }
+
+#if defined(PX4_DIAG_FRAM_WRITETEST)
+
+    }
+
+#endif
+    if (myoptind < argc) {
+        unsigned int num_instances;
+        mtd_instance_s **instances =
+                px4_mtd_get_instances(&num_instances);
+
+        if (instances == nullptr) {
+                PX4_ERR("Driver not running");
+                return -1;
+        }
+
+        if (instance < 0 || (unsigned)instance >= num_instances) {
+                PX4_ERR("invalid instance");
+                return -1;
+        }
+
+        if (instances[instance] == nullptr) {
+                PX4_ERR("Invalid MTD instance");
+                return 1;
+        }
 
 #if defined(PX4_DIAG_FRAM_WRITETEST)
 
@@ -847,7 +1232,8 @@ int mtd_main(int argc, char *argv[])
     if (strcmp(cmd, "status") != 0 &&
         strcmp(cmd, "stats") != 0 &&
         strcmp(cmd, "verify") != 0 &&
-        strcmp(cmd, "dump") != 0) {
+        strcmp(cmd, "dump") != 0 &&
+        strcmp(cmd, "restore") != 0) {
 
         PX4_ERR("FRAM DIAG: Command prohibited");
         return 1;
@@ -895,9 +1281,29 @@ int mtd_main(int argc, char *argv[])
 
 #if defined(PX4_DIAG_FRAM_WRITETEST)
 
-		if (!strcmp(argv[myoptind], "dump")) {
-		    return mtd_dump(*instances[instance]);
-		}
+    if (!strcmp(argv[myoptind], "dump")) {
+        return mtd_dump(*instances[instance]);
+    }
+
+    if (!strcmp(argv[myoptind], "restore")) {
+
+        if (!direct_restore) {
+            RestoreLock lock;
+
+            if (!lock.locked()) {
+                PX4_ERR("FRAM RESTORE: Mutex acquisition failed");
+                return 1;
+            }
+
+            return restore_fail(
+                "Use mtd restore without options");
+        }
+
+        return mtd_restore(
+            *instances[instance],
+            argc - myoptind - 1,
+            &argv[myoptind + 1]);
+    }
 
 #endif
 

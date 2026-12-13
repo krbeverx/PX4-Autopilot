@@ -1,13 +1,13 @@
 #!/bin/sh
 #
-# DiagFRAM06B - Isolated FRAM diagnostics
+# DiagFRAM06C1A-R1 - Isolated FRAM diagnostics
 # Bench diagnostic firmware only.
 #
 
 set +e
 
 echo "================================"
-echo "DiagFRAM06B"
+echo "DiagFRAM06C1A-R1"
 echo "RAW FRAM ISOLATION"
 echo "BENCH DIAGNOSTIC FIRMWARE ONLY"
 echo "================================"
