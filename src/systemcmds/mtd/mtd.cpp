@@ -396,6 +396,135 @@ static int mtd_verify(const mtd_instance_s &instance)
     return passed ? 0 : 1;
 }
 
+
+#if defined(PX4_DIAG_FRAM_WRITETEST)
+
+static int mtd_dump(const mtd_instance_s &instance)
+{
+    constexpr unsigned BLOCK_SIZE = 32;
+    constexpr unsigned BLOCK_COUNT = 512;
+    constexpr unsigned CAPACITY = BLOCK_SIZE * BLOCK_COUNT;
+
+    struct mtd_dev_s *dev = instance.mtd_dev;
+
+    // Independently enforce raw isolation.
+    if (instance.raw_isolated != 1 ||
+        instance.config_result != 0 ||
+        instance.n_partitions_current != 0 ||
+        dev == nullptr) {
+
+        PX4_ERR("FRAM DUMP: Raw isolation not established");
+        return 1;
+    }
+
+    if (dev->ioctl == nullptr ||
+        dev->bread == nullptr) {
+
+        PX4_ERR("FRAM DUMP: Device interface unavailable");
+        return 1;
+    }
+
+    // Verify physical geometry.
+    struct mtd_geometry_s geo {};
+
+    int ret = dev->ioctl(
+        dev,
+        MTDIOC_GEOMETRY,
+        (unsigned long)((uintptr_t)&geo));
+
+    if (ret != 0) {
+        PX4_ERR("FRAM DUMP: Geometry query failed: %d", ret);
+        return 1;
+    }
+
+    if (geo.blocksize != BLOCK_SIZE ||
+        geo.erasesize != BLOCK_SIZE ||
+        geo.neraseblocks != BLOCK_COUNT) {
+
+        PX4_ERR("FRAM DUMP: Unexpected geometry");
+        return 1;
+    }
+
+    // Independently verify sector information.
+    struct partition_info_s info {};
+
+    ret = dev->ioctl(
+        dev,
+        BIOC_PARTINFO,
+        (unsigned long)((uintptr_t)&info));
+
+    if (ret != 0) {
+        PX4_ERR("FRAM DUMP: BIOC_PARTINFO failed: %d", ret);
+        return 1;
+    }
+
+    if (info.sectorsize != BLOCK_SIZE ||
+        info.numsectors != BLOCK_COUNT ||
+        info.startsector != 0) {
+
+        PX4_ERR("FRAM DUMP: Sector geometry mismatch");
+        return 1;
+    }
+
+    uint8_t data[BLOCK_SIZE];
+    char hex[BLOCK_SIZE * 2 + 1];
+
+    static constexpr char digits[] =
+        "0123456789abcdef";
+
+    uint32_t crc = 0;
+
+    printf("\nFRAM_DUMP_BEGIN\n");
+    printf("BLOCK_SIZE=%u\n", BLOCK_SIZE);
+    printf("BLOCK_COUNT=%u\n", BLOCK_COUNT);
+    printf("CAPACITY=%u\n", CAPACITY);
+
+    for (unsigned block = 0;
+         block < BLOCK_COUNT;
+         block++) {
+
+        ssize_t result = dev->bread(
+            dev, block, 1, data);
+
+        if (result != 1) {
+
+            printf("FRAM_DUMP_ABORT\n");
+
+            PX4_ERR("FRAM DUMP: Read failed at block %u",
+                    block);
+
+            return 1;
+        }
+
+        crc = crc32part(
+            data,
+            BLOCK_SIZE,
+            crc);
+
+        // Convert binary data to hexadecimal.
+        for (unsigned j = 0; j < BLOCK_SIZE; j++) {
+
+            hex[j * 2] =
+                digits[data[j] >> 4];
+
+            hex[j * 2 + 1] =
+                digits[data[j] & 0x0F];
+        }
+
+        hex[BLOCK_SIZE * 2] = '\0';
+
+        printf("BLOCK %04u %s\n", block, hex);
+    }
+
+    printf("CRC32=%08lx\n", (unsigned long)crc);
+    printf("FRAM_DUMP_END\n");
+
+    return 0;
+}
+
+#endif // PX4_DIAG_FRAM_WRITETEST
+
+
 static int mtd_stats(const mtd_instance_s &instance)
 {
     struct mtd_dev_s *dev = instance.mtd_dev;
@@ -476,7 +605,13 @@ static void print_usage()
         PRINT_MODULE_USAGE_ARG("<partition_name1> [<partition_name2> ...]",
                                "Partition names (eg. /fs/mtd_params), use system default if not provided", true);
 #else
-        printf("mtd status | verify | stats\n");
+
+#if defined(PX4_DIAG_FRAM_WRITETEST)
+    printf("mtd status | verify | stats | dump\n");
+#else
+    printf("mtd status | verify | stats\n");
+#endif
+
 #endif
 }
 
@@ -711,7 +846,8 @@ int mtd_main(int argc, char *argv[])
 
     if (strcmp(cmd, "status") != 0 &&
         strcmp(cmd, "stats") != 0 &&
-        strcmp(cmd, "verify") != 0) {
+        strcmp(cmd, "verify") != 0 &&
+        strcmp(cmd, "dump") != 0) {
 
         PX4_ERR("FRAM DIAG: Command prohibited");
         return 1;
@@ -756,6 +892,14 @@ int mtd_main(int argc, char *argv[])
                 if (!strcmp(argv[myoptind], "stats")) {
                         return mtd_stats(*instances[instance]);
                 }
+
+#if defined(PX4_DIAG_FRAM_WRITETEST)
+
+		if (!strcmp(argv[myoptind], "dump")) {
+		    return mtd_dump(*instances[instance]);
+		}
+
+#endif
 
                 if (!strcmp(argv[myoptind], "erase")) {
                         return mtd_erase(*instances[instance]);
