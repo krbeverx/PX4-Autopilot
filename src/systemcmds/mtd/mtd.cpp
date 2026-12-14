@@ -59,6 +59,9 @@
 #include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <pthread.h>
+#if defined(PX4_DIAG_FRAM_WRITETEST)
+#include <drivers/drv_hrt.h>
+#endif
 
 #include <nuttx/spi/spi.h>
 #include <nuttx/mtd/mtd.h>
@@ -538,6 +541,15 @@ static constexpr unsigned RESTORE_CAPACITY =
 static constexpr uint32_t RESTORE_EXPECTED_CRC =
     0x1f40fa9eUL;
 
+// DiagFRAM06C1B-2: Session timing limits.
+// All HRT timestamps and durations are in microseconds.
+
+static constexpr hrt_abstime RESTORE_IDLE_TIMEOUT_US =
+    30ULL * 1000000ULL;
+
+static constexpr hrt_abstime RESTORE_MAX_LIFETIME_US =
+    300ULL * 1000000ULL;
+
 enum class RestoreState : uint8_t {
     Idle,
     Receiving,
@@ -586,6 +598,9 @@ static constexpr unsigned RESTORE_TOKEN_LENGTH = 32;
 
 static char restore_token[RESTORE_TOKEN_LENGTH + 1] {};
 
+static hrt_abstime restore_started_at = 0;
+static hrt_abstime restore_last_activity_at = 0;
+
 static void restore_reset()
 {
     memset(restore_image, 0, sizeof(restore_image));
@@ -594,7 +609,54 @@ static void restore_reset()
 
     restore_received = 0;
     restore_crc = 0;
+
+    restore_started_at = 0;
+    restore_last_activity_at = 0;
+
     restore_state = RestoreState::Idle;
+}
+
+// Caller must hold restore_mutex.
+static const char *restore_expiration_reason(
+    hrt_abstime now)
+{
+    if (restore_state == RestoreState::Idle) {
+        return nullptr;
+    }
+
+    if (now < restore_started_at ||
+        now < restore_last_activity_at) {
+
+        return "Invalid monotonic timestamp";
+    }
+
+    if ((now - restore_started_at) >=
+        RESTORE_MAX_LIFETIME_US) {
+
+        return "Maximum session lifetime exceeded";
+    }
+
+    if ((now - restore_last_activity_at) >=
+        RESTORE_IDLE_TIMEOUT_US) {
+
+        return "Session inactivity timeout";
+    }
+
+    return nullptr;
+}
+
+// Caller must hold restore_mutex.
+static const char *restore_expire_if_needed(
+    hrt_abstime now)
+{
+    const char *reason =
+        restore_expiration_reason(now);
+
+    if (reason != nullptr) {
+        restore_reset();
+    }
+
+    return reason;
 }
 
 static const char *restore_state_name()
@@ -767,6 +829,13 @@ static int mtd_restore(
         return 1;
     }
 
+    const char *expired =
+	restore_expire_if_needed(hrt_absolute_time());
+
+    if (expired != nullptr) {
+	printf("RESTORE_EXPIRED: %s\n", expired);
+    }
+
     if (argc < 1) {
         return restore_reject("Missing subcommand");
     }
@@ -817,9 +886,12 @@ static int mtd_restore(
                argv[1],
                RESTORE_TOKEN_LENGTH + 1);
 
-        restore_state = RestoreState::Receiving;
+	restore_started_at = hrt_absolute_time();
+	restore_last_activity_at = restore_started_at;
 
-        printf("RESTORE_BEGIN\n");
+	restore_state = RestoreState::Receiving;
+
+	printf("RESTORE_BEGIN\n");
         printf("BLOCK_SIZE=%u\n", RESTORE_BLOCK_SIZE);
         printf("BLOCK_COUNT=%u\n", RESTORE_BLOCK_COUNT);
         printf("CAPACITY=%u\n", RESTORE_CAPACITY);
@@ -861,10 +933,31 @@ static int mtd_restore(
         printf("CRC32=%08lx\n",
                (unsigned long)restore_crc);
 
-        printf("SESSION_ACTIVE=%u\n",
-               restore_state != RestoreState::Idle ? 1U : 0U);
+	printf("SESSION_ACTIVE=%u\n",
+	       restore_state != RestoreState::Idle ? 1U : 0U);
 
-        printf("WRITE_ENABLED=0\n");
+	const hrt_abstime now = hrt_absolute_time();
+
+	const bool active =
+	    restore_state != RestoreState::Idle;
+
+	printf("SESSION_AGE_MS=%" PRIu64 "\n",
+	       active ?
+	       (uint64_t)((now - restore_started_at) / 1000ULL) :
+	       (uint64_t)0);
+
+	printf("SESSION_IDLE_MS=%" PRIu64 "\n",
+	       active ?
+	       (uint64_t)((now - restore_last_activity_at) / 1000ULL) :
+	       (uint64_t)0);
+
+	printf("IDLE_TIMEOUT_MS=%" PRIu64 "\n",
+	       (uint64_t)(RESTORE_IDLE_TIMEOUT_US / 1000ULL));
+
+	printf("MAX_LIFETIME_MS=%" PRIu64 "\n",
+	       (uint64_t)(RESTORE_MAX_LIFETIME_US / 1000ULL));
+
+	printf("WRITE_ENABLED=0\n");
 
         return 0;
     }
@@ -913,10 +1006,12 @@ static int mtd_restore(
         memcpy(&restore_image[index * RESTORE_BLOCK_SIZE],
                data, RESTORE_BLOCK_SIZE);
 
-        restore_bitmap[byte_index] |= mask;
-        restore_received++;
+	restore_bitmap[byte_index] |= mask;
+	restore_received++;
 
-        printf("RESTORE_ACK=%04u\n", index);
+	restore_last_activity_at = hrt_absolute_time();
+
+	printf("RESTORE_ACK=%04u\n", index);
 
         return 0;
     }
@@ -956,9 +1051,11 @@ static int mtd_restore(
             return restore_fail("CRC32 mismatch");
         }
 
-        restore_state = RestoreState::Validated;
+	restore_last_activity_at = hrt_absolute_time();
 
-        printf("RESTORE_VALIDATED\n");
+	restore_state = RestoreState::Validated;
+
+	printf("RESTORE_VALIDATED\n");
         printf("CAPACITY=%u\n", RESTORE_CAPACITY);
         printf("CRC32=%08lx\n",
                (unsigned long)restore_crc);
