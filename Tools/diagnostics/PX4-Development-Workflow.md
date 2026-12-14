@@ -79,6 +79,81 @@ python -m pip --version
 
 The pip pin is a compatibility workaround for this legacy PX4 release, not a universal requirement. Keep each clone's environment separate. Record any dependency changes. Use `deactivate` before deleting an obsolete environment directory.
 
+
+### Source Code Formatting and Whitespace Cleanup
+
+**Environment: Ubuntu Bash**
+
+Before building or committing source modifications, inspect the changes for formatting inconsistencies and trailing whitespace.
+
+#### 1. Detect whitespace problems
+
+```bash
+git diff --check
+```
+
+No output indicates that Git detected no whitespace errors in the diff.
+
+#### 2. Correct indentation within a specific function
+
+The following example replaces exactly seven leading spaces with eight within the `mtd_restore()` function.
+
+```bash
+sed -i '/^static int mtd_restore(/,/^}/s/^ \{7\}\([^ ]\)/        \1/' src/systemcmds/mtd/mtd.cpp
+```
+
+Modify the function name, indentation count and source file as appropriate for other projects.
+
+This command assumes the function's closing brace begins at column one.
+
+#### 3. Remove trailing whitespace from specific lines
+
+```bash
+sed -i '/printf("WRITE_ENABLED=0\\n");/s/[[:blank:]]*$//' src/systemcmds/mtd/mtd.cpp
+```
+
+#### 4. Remove trailing whitespace throughout a source file
+
+```bash
+sed -i 's/[[:blank:]]*$//' src/systemcmds/mtd/mtd.cpp
+```
+
+Use this broader command only when whole-file whitespace cleanup is acceptable.
+
+#### 5. Preview whitespace cleanup without modifying the file
+
+```bash
+sed 's/[[:blank:]]*$//' src/systemcmds/mtd/mtd.cpp | diff -u src/systemcmds/mtd/mtd.cpp -
+```
+
+#### 6. Verify the resulting changes
+
+```bash
+git diff --check
+```
+
+```bash
+git diff --stat
+```
+
+```bash
+git diff -- src/systemcmds/mtd/mtd.cpp
+```
+
+```bash
+git status --short
+```
+
+**Acceptance criteria:**
+
+- No reported whitespace errors.
+- Consistent source code indentation.
+- No unintended functional changes.
+- No unrelated source modifications.
+
+**Caution:** The `sed -i` option modifies the source file directly. Always review the resulting Git diff before building or committing.
+
+
 ## 5. Development branch and source changes
 
 **Bash**
