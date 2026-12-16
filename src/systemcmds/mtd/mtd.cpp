@@ -654,6 +654,22 @@ static uint32_t restore_watchdog_lock_misses = 0;
 static uint32_t restore_watchdog_mutex_errors = 0;
 static uint32_t restore_watchdog_schedule_errors = 0;
 
+// Terminal scheduling failure cleanup diagnostics.
+// Protected by short critical sections.
+
+static uint32_t restore_watchdog_schedule_cleanups = 0;
+static uint32_t restore_watchdog_schedule_cleanup_misses = 0;
+#if defined(PX4_DIAG_FRAM_FAULT_INJECTION)
+
+// One-shot scheduling failure injection.
+// Protected by short critical sections.
+
+static bool restore_fault_schedule_pending = false;
+static uint32_t restore_fault_schedule_injections = 0;
+static int restore_fault_schedule_last_result = 0;
+
+#endif // PX4_DIAG_FRAM_FAULT_INJECTION
+
 // LPWORK stack high-water diagnostics.
 // Protected by short critical sections.
 
@@ -859,6 +875,76 @@ static void restore_watchdog_sample_stack()
     leave_critical_section(flags);
 }
 
+// Best-effort terminal cleanup following a scheduling failure.
+//
+// The scheduling fault must already be latched.
+// Never block LPWORK waiting for restore_mutex.
+
+static void restore_watchdog_schedule_cleanup()
+{
+    const int lock_result =
+        pthread_mutex_trylock(&restore_mutex);
+
+    if (lock_result == 0) {
+
+        if (restore_state != RestoreState::Idle) {
+
+            restore_reset();
+
+            restore_health_invalidations++;
+            restore_last_expiration_reason =
+                "Watchdog scheduling failure";
+
+            irqstate_t flags = enter_critical_section();
+
+            restore_watchdog_schedule_cleanups++;
+
+            leave_critical_section(flags);
+        }
+
+        const int unlock_result =
+            pthread_mutex_unlock(&restore_mutex);
+
+        if (unlock_result != 0) {
+            restore_latch_mutex_fault();
+        }
+
+    } else if (lock_result == EBUSY) {
+
+        irqstate_t flags = enter_critical_section();
+
+        restore_watchdog_schedule_cleanup_misses++;
+
+        leave_critical_section(flags);
+
+    } else {
+        restore_latch_mutex_fault();
+    }
+}
+
+#if defined(PX4_DIAG_FRAM_FAULT_INJECTION)
+
+// Consume a pending scheduling failure exactly once.
+
+static bool restore_fault_consume_schedule()
+{
+    irqstate_t flags = enter_critical_section();
+
+    const bool inject = restore_fault_schedule_pending;
+
+    if (inject) {
+        restore_fault_schedule_pending = false;
+        restore_fault_schedule_injections++;
+        restore_fault_schedule_last_result = -EIO;
+    }
+
+    leave_critical_section(flags);
+
+    return inject;
+}
+
+#endif // PX4_DIAG_FRAM_FAULT_INJECTION
+
 static void restore_watchdog_callback(void *arg)
 {
     (void)arg;
@@ -984,12 +1070,18 @@ static void restore_watchdog_callback(void *arg)
     // Reschedule only after releasing the restore mutex
     // and leaving all critical sections.
 
-    const int ret = work_queue(
-        LPWORK,
-        &restore_watchdog_work,
-        restore_watchdog_callback,
-        nullptr,
-        MSEC2TICK(RESTORE_WATCHDOG_INTERVAL_MS));
+#if defined(PX4_DIAG_FRAM_FAULT_INJECTION)
+    const int ret = restore_fault_consume_schedule() ?
+                    -EIO :
+#else
+    const int ret =
+#endif
+        work_queue(
+            LPWORK,
+            &restore_watchdog_work,
+            restore_watchdog_callback,
+            nullptr,
+            MSEC2TICK(RESTORE_WATCHDOG_INTERVAL_MS));
 
     flags = enter_critical_section();
 
@@ -1000,6 +1092,14 @@ static void restore_watchdog_callback(void *arg)
     }
 
     leave_critical_section(flags);
+
+    // No subsequent callback is guaranteed following
+    // a scheduling failure. Attempt terminal cleanup
+    // without blocking LPWORK.
+
+    if (ret != 0) {
+        restore_watchdog_schedule_cleanup();
+    }
 
     // Stack measurement is observational and occurs
     // outside the restore mutex and critical sections.
@@ -1029,6 +1129,14 @@ struct RestoreWatchdogSnapshot {
     uint32_t lock_misses;
     uint32_t mutex_errors;
     uint32_t schedule_errors;
+    uint32_t schedule_cleanups;
+    uint32_t schedule_cleanup_misses;
+
+#if defined(PX4_DIAG_FRAM_FAULT_INJECTION)
+    bool fault_schedule_pending;
+    uint32_t fault_schedule_injections;
+    int fault_schedule_last_result;
+#endif
 
     bool stack_valid;
 
@@ -1061,6 +1169,23 @@ static RestoreWatchdogSnapshot restore_watchdog_snapshot()
     snapshot.lock_misses = restore_watchdog_lock_misses;
     snapshot.mutex_errors = restore_watchdog_mutex_errors;
     snapshot.schedule_errors = restore_watchdog_schedule_errors;
+
+    snapshot.schedule_cleanups =
+        restore_watchdog_schedule_cleanups;
+
+    snapshot.schedule_cleanup_misses =
+        restore_watchdog_schedule_cleanup_misses;
+
+#if defined(PX4_DIAG_FRAM_FAULT_INJECTION)
+    snapshot.fault_schedule_pending =
+        restore_fault_schedule_pending;
+
+    snapshot.fault_schedule_injections =
+        restore_fault_schedule_injections;
+
+    snapshot.fault_schedule_last_result =
+        restore_fault_schedule_last_result;
+#endif
 
     snapshot.stack_valid = restore_watchdog_stack_valid;
     snapshot.stack_size = restore_watchdog_stack_size;
@@ -1396,6 +1521,12 @@ static void restore_watchdog_print_status()
     printf("WATCHDOG_SCHEDULE_ERRORS=%" PRIu32 "\n",
            snapshot.schedule_errors);
 
+    printf("WATCHDOG_SCHEDULE_CLEANUPS=%" PRIu32 "\n",
+           snapshot.schedule_cleanups);
+
+    printf("WATCHDOG_SCHEDULE_CLEANUP_MISSES=%" PRIu32 "\n",
+           snapshot.schedule_cleanup_misses);
+
     const uint32_t stack_free =
         snapshot.stack_used <= snapshot.stack_size ?
         snapshot.stack_size - snapshot.stack_used : 0;
@@ -1619,6 +1750,9 @@ static int mtd_fault(
     const bool is_hold =
         strcmp(argv[0], "hold") == 0;
 
+    const bool is_schedule =
+        strcmp(argv[0], "schedule") == 0;
+
     unsigned hold_ms = 0;
 
     if (is_status) {
@@ -1643,6 +1777,15 @@ static int mtd_fault(
 
         } else {
             PX4_ERR("Unsupported fault hold duration");
+            return 1;
+        }
+
+    } else if (is_schedule) {
+
+        if (argc != 2 ||
+            strcmp(argv[1], "once") != 0) {
+
+            PX4_ERR("Usage: mtd fault schedule once");
             return 1;
         }
 
@@ -1676,9 +1819,37 @@ static int mtd_fault(
 
         if (is_status) {
 
+            const RestoreWatchdogSnapshot snapshot =
+                restore_watchdog_snapshot();
+
             printf("FAULT_INJECTION_ENABLED=1\n");
             printf("FAULT_HOLD_SHORT_MS=750\n");
             printf("FAULT_HOLD_LONG_MS=2500\n");
+
+            printf("FAULT_SCHEDULE_PENDING=%u\n",
+                   snapshot.fault_schedule_pending ? 1U : 0U);
+
+            printf("FAULT_SCHEDULE_INJECTIONS=%" PRIu32 "\n",
+                   snapshot.fault_schedule_injections);
+
+            printf("FAULT_SCHEDULE_LAST_RESULT=%d\n",
+                   snapshot.fault_schedule_last_result);
+
+            // Observe session state without invoking
+            // expiration or watchdog health enforcement.
+
+            printf("FAULT_OBSERVED_STATE=%s\n",
+                   restore_state_name());
+
+            printf("FAULT_OBSERVED_BLOCKS=%u\n",
+                   restore_received);
+
+            printf("FAULT_OBSERVED_CRC32=%08" PRIx32 "\n",
+                   restore_crc);
+
+            printf("FAULT_OBSERVED_SESSION_ACTIVE=%u\n",
+                   restore_state != RestoreState::Idle ? 1U : 0U);
+
             printf("WRITE_ENABLED=0\n");
 
             restore_watchdog_print_status();
@@ -1692,6 +1863,41 @@ static int mtd_fault(
         if (reason != nullptr) {
             printf("FAULT_REJECTED: %s\n", reason);
             return 1;
+        }
+
+        if (is_schedule) {
+
+            irqstate_t flags = enter_critical_section();
+
+            const bool unavailable =
+                !restore_watchdog_running ||
+                restore_watchdog_schedule_fault ||
+                restore_watchdog_mutex_fault ||
+                restore_watchdog_timing_fault;
+
+            const bool already_pending =
+                restore_fault_schedule_pending;
+
+            if (!unavailable && !already_pending) {
+                restore_fault_schedule_pending = true;
+            }
+
+            leave_critical_section(flags);
+
+            if (unavailable) {
+                printf("FAULT_REJECTED: Watchdog unavailable\n");
+                return 1;
+            }
+
+            if (already_pending) {
+                printf("FAULT_REJECTED: Injection already pending\n");
+                return 1;
+            }
+
+            printf("FAULT_SCHEDULE_REQUESTED\n");
+            printf("WRITE_ENABLED=0\n");
+
+            return 0;
         }
 
         before = restore_watchdog_snapshot();
@@ -2142,7 +2348,7 @@ static void print_usage()
         PRINT_MODULE_USAGE_PARAM_COMMENT("Watchdog usage: mtd watchdog start");
 #if defined(PX4_DIAG_FRAM_FAULT_INJECTION)
         PRINT_MODULE_USAGE_COMMAND_DESCR("fault", "Bench-only watchdog fault injection");
-        PRINT_MODULE_USAGE_PARAM_COMMENT("Fault usage: mtd fault status | hold 750 | hold 2500");
+        PRINT_MODULE_USAGE_PARAM_COMMENT("Fault usage: mtd fault status | hold 750 | hold 2500 | schedule once");
 #endif
 
 #endif
@@ -2163,7 +2369,7 @@ static void print_usage()
 
 #if defined(PX4_DIAG_FRAM_FAULT_INJECTION)
     printf("mtd status | verify | stats | dump | restore | watchdog | fault\n");
-    printf("Fault usage: mtd fault status | hold 750 | hold 2500\n");
+    printf("Fault usage: mtd fault status | hold 750 | hold 2500 | schedule once\n");
 #else
     printf("mtd status | verify | stats | dump | restore | watchdog\n");
 #endif
