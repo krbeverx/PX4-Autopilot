@@ -1182,6 +1182,11 @@ static int restore_watchdog_start()
     }
 
     printf("WATCHDOG_STARTED\n");
+#if defined(PX4_DIAG_FRAM_FAULT_INJECTION)
+    printf("WARNING: BENCH-ONLY FAULT-INJECTION FIRMWARE\n");
+    printf("FAULT_INJECTION_ENABLED=1\n");
+#endif
+
     printf("WATCHDOG_INTERVAL_MS=%u\n",
            RESTORE_WATCHDOG_INTERVAL_MS);
 
@@ -1596,6 +1601,176 @@ static int restore_fail(const char *reason)
     return 1;
 }
 
+#if defined(PX4_DIAG_FRAM_FAULT_INJECTION)
+
+static int mtd_fault(
+    const mtd_instance_s &instance,
+    int argc,
+    char *argv[])
+{
+    if (argc < 1) {
+        PX4_ERR("Missing fault subcommand");
+        return 1;
+    }
+
+    const bool is_status =
+        strcmp(argv[0], "status") == 0;
+
+    const bool is_hold =
+        strcmp(argv[0], "hold") == 0;
+
+    unsigned hold_ms = 0;
+
+    if (is_status) {
+
+        if (argc != 1) {
+            PX4_ERR("Invalid fault status arguments");
+            return 1;
+        }
+
+    } else if (is_hold) {
+
+        if (argc != 2) {
+            PX4_ERR("Usage: mtd fault hold 750|2500");
+            return 1;
+        }
+
+        if (strcmp(argv[1], "750") == 0) {
+            hold_ms = 750;
+
+        } else if (strcmp(argv[1], "2500") == 0) {
+            hold_ms = 2500;
+
+        } else {
+            PX4_ERR("Unsupported fault hold duration");
+            return 1;
+        }
+
+    } else {
+        PX4_ERR("Unsupported fault subcommand");
+        return 1;
+    }
+
+    hrt_abstime started_at = 0;
+    hrt_abstime finished_at = 0;
+
+    RestoreWatchdogSnapshot before {};
+    RestoreWatchdogSnapshot after {};
+
+    {
+        RestoreLock lock;
+
+        if (!lock.locked()) {
+            PX4_ERR("FRAM FAULT: Mutex acquisition failed");
+            return 1;
+        }
+
+        if (!restore_geometry_valid(instance)) {
+
+            restore_invalidate_infrastructure_locked(
+                "Invalid raw geometry");
+
+            PX4_ERR("FRAM FAULT: Invalid raw geometry");
+            return 1;
+        }
+
+        if (is_status) {
+
+            printf("FAULT_INJECTION_ENABLED=1\n");
+            printf("FAULT_HOLD_SHORT_MS=750\n");
+            printf("FAULT_HOLD_LONG_MS=2500\n");
+            printf("WRITE_ENABLED=0\n");
+
+            restore_watchdog_print_status();
+
+            return 0;
+        }
+
+        const char *reason =
+            restore_watchdog_enforce_health();
+
+        if (reason != nullptr) {
+            printf("FAULT_REJECTED: %s\n", reason);
+            return 1;
+        }
+
+        before = restore_watchdog_snapshot();
+
+        printf("FAULT_HOLD_BEGIN_MS=%u\n", hold_ms);
+
+        started_at = hrt_absolute_time();
+
+        const hrt_abstime duration_us =
+            (hrt_abstime)hold_ms * 1000ULL;
+
+        // Sleep while retaining the real restore mutex.
+        // No critical section is held during this delay.
+
+        while (true) {
+
+            const hrt_abstime now =
+                hrt_absolute_time();
+
+            if (now < started_at) {
+                PX4_ERR("FRAM FAULT: Invalid timestamp");
+                return 1;
+            }
+
+            const hrt_abstime elapsed =
+                now - started_at;
+
+            if (elapsed >= duration_us) {
+                break;
+            }
+
+            const hrt_abstime remaining =
+                duration_us - elapsed;
+
+            const useconds_t sleep_us =
+                (useconds_t)(remaining > 100000ULL ?
+                             100000ULL : remaining);
+
+            if (usleep(sleep_us) != 0 &&
+                errno != EINTR) {
+
+                PX4_ERR("FRAM FAULT: Sleep failed");
+                return 1;
+            }
+        }
+
+        finished_at = hrt_absolute_time();
+
+        after = restore_watchdog_snapshot();
+
+    } // RestoreLock releases the mutex here.
+
+    printf("FAULT_HOLD_COMPLETE\n");
+
+    printf("FAULT_HOLD_REQUESTED_MS=%u\n",
+           hold_ms);
+
+    printf("FAULT_HOLD_ELAPSED_US=%" PRIu64 "\n",
+           (uint64_t)(finished_at - started_at));
+
+    printf("FAULT_CALLBACK_DELTA=%" PRIu32 "\n",
+           after.callbacks - before.callbacks);
+
+    printf("FAULT_CHECK_DELTA=%" PRIu32 "\n",
+           after.checks - before.checks);
+
+    printf("FAULT_LOCK_MISS_DELTA=%" PRIu32 "\n",
+           after.lock_misses - before.lock_misses);
+
+    printf("FAULT_TIMING_LATCHED=%u\n",
+           after.timing_fault ? 1U : 0U);
+
+    printf("WRITE_ENABLED=0\n");
+
+    return 0;
+}
+
+#endif // PX4_DIAG_FRAM_FAULT_INJECTION
+
 static int mtd_restore(
     const mtd_instance_s &instance,
     int argc,
@@ -1965,6 +2140,11 @@ static void print_usage()
         PRINT_MODULE_USAGE_COMMAND_DESCR("restore", "SRAM-only restore staging");
         PRINT_MODULE_USAGE_COMMAND_DESCR("watchdog", "Start restore watchdog");
         PRINT_MODULE_USAGE_PARAM_COMMENT("Watchdog usage: mtd watchdog start");
+#if defined(PX4_DIAG_FRAM_FAULT_INJECTION)
+        PRINT_MODULE_USAGE_COMMAND_DESCR("fault", "Bench-only watchdog fault injection");
+        PRINT_MODULE_USAGE_PARAM_COMMENT("Fault usage: mtd fault status | hold 750 | hold 2500");
+#endif
+
 #endif
 
         PRINT_MODULE_USAGE_COMMAND_DESCR("readtest", "Perform read test");
@@ -1980,8 +2160,16 @@ static void print_usage()
 #else
 
 #if defined(PX4_DIAG_FRAM_WRITETEST)
+
+#if defined(PX4_DIAG_FRAM_FAULT_INJECTION)
+    printf("mtd status | verify | stats | dump | restore | watchdog | fault\n");
+    printf("Fault usage: mtd fault status | hold 750 | hold 2500\n");
+#else
     printf("mtd status | verify | stats | dump | restore | watchdog\n");
+#endif
+
     printf("Watchdog usage: mtd watchdog start\n");
+
 #else
     printf("mtd status | verify | stats\n");
 #endif
@@ -2196,7 +2384,21 @@ int mtd_main(int argc, char *argv[])
         argc > 1 &&
         strcmp(argv[1], "watchdog") == 0;
 
+#if defined(PX4_DIAG_FRAM_FAULT_INJECTION)
+
+    const bool direct_fault =
+        argc > 1 &&
+        strcmp(argv[1], "fault") == 0;
+
+    if (!direct_restore &&
+        !direct_watchdog &&
+        !direct_fault) {
+
+#else
+
     if (!direct_restore && !direct_watchdog) {
+
+#endif
 
 #endif
 
@@ -2272,6 +2474,9 @@ int mtd_main(int argc, char *argv[])
         strcmp(cmd, "verify") != 0 &&
         strcmp(cmd, "dump") != 0 &&
         strcmp(cmd, "restore") != 0 &&
+#if defined(PX4_DIAG_FRAM_FAULT_INJECTION)
+        strcmp(cmd, "fault") != 0 &&
+#endif
         strcmp(cmd, "watchdog") != 0) {
 
         PX4_ERR("FRAM DIAG: Command prohibited");
@@ -2325,6 +2530,23 @@ int mtd_main(int argc, char *argv[])
                 }
 
 #if defined(PX4_DIAG_FRAM_WRITETEST)
+
+#if defined(PX4_DIAG_FRAM_FAULT_INJECTION)
+
+    if (!strcmp(argv[myoptind], "fault")) {
+
+        if (!direct_fault) {
+            PX4_ERR("Use mtd fault without options");
+            return 1;
+        }
+
+        return mtd_fault(
+            *instances[instance],
+            argc - myoptind - 1,
+            &argv[myoptind + 1]);
+    }
+
+#endif // PX4_DIAG_FRAM_FAULT_INJECTION
 
     if (!strcmp(argv[myoptind], "watchdog")) {
 
