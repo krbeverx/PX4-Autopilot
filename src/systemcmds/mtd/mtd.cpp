@@ -59,8 +59,14 @@
 #include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <pthread.h>
+
 #if defined(PX4_DIAG_FRAM_WRITETEST)
 #include <drivers/drv_hrt.h>
+#include <nuttx/wqueue.h>
+#include <nuttx/clock.h>
+#include <nuttx/irq.h>
+#include <nuttx/arch.h>
+#include <nuttx/sched.h>
 #endif
 
 #include <nuttx/spi/spi.h>
@@ -84,6 +90,7 @@ static int mtd_status(void)
 {
 	int ret = 0;
 	bool running = false;
+
 	unsigned int num_instances;
 
 	mtd_instance_s **instances = px4_mtd_get_instances(&num_instances);
@@ -550,6 +557,14 @@ static constexpr hrt_abstime RESTORE_IDLE_TIMEOUT_US =
 static constexpr hrt_abstime RESTORE_MAX_LIFETIME_US =
     300ULL * 1000000ULL;
 
+// DiagFRAM06C1B-2B: Autonomous watchdog configuration.
+
+static constexpr unsigned RESTORE_WATCHDOG_INTERVAL_MS =
+    250;
+
+static constexpr hrt_abstime RESTORE_WATCHDOG_STALE_US =
+    2000ULL * 1000ULL;
+
 enum class RestoreState : uint8_t {
     Idle,
     Receiving,
@@ -559,18 +574,35 @@ enum class RestoreState : uint8_t {
 static pthread_mutex_t restore_mutex =
     PTHREAD_MUTEX_INITIALIZER;
 
+static void restore_latch_mutex_fault();
+
 class RestoreLock
 {
 public:
     RestoreLock()
-        : _locked(pthread_mutex_lock(&restore_mutex) == 0)
+        : _locked(false)
     {
+        const int result =
+            pthread_mutex_lock(&restore_mutex);
+
+        if (result == 0) {
+            _locked = true;
+
+        } else {
+            restore_latch_mutex_fault();
+        }
     }
 
     ~RestoreLock()
     {
         if (_locked) {
-            pthread_mutex_unlock(&restore_mutex);
+
+            const int result =
+                pthread_mutex_unlock(&restore_mutex);
+
+            if (result != 0) {
+                restore_latch_mutex_fault();
+            }
         }
     }
 
@@ -600,6 +632,71 @@ static char restore_token[RESTORE_TOKEN_LENGTH + 1] {};
 
 static hrt_abstime restore_started_at = 0;
 static hrt_abstime restore_last_activity_at = 0;
+
+// Persistent watchdog infrastructure.
+// Watchdog metadata is protected by short critical sections.
+
+static struct work_s restore_watchdog_work {};
+
+static bool restore_watchdog_running = false;
+static bool restore_watchdog_seen_callback = false;
+
+static hrt_abstime restore_watchdog_started_at = 0;
+static hrt_abstime restore_watchdog_heartbeat = 0;
+
+static hrt_abstime restore_watchdog_last_check = 0;
+static bool restore_watchdog_seen_check = false;
+static uint32_t restore_watchdog_checks = 0;
+
+static uint32_t restore_watchdog_callbacks = 0;
+
+static uint32_t restore_watchdog_lock_misses = 0;
+static uint32_t restore_watchdog_mutex_errors = 0;
+static uint32_t restore_watchdog_schedule_errors = 0;
+
+// LPWORK stack high-water diagnostics.
+// Protected by short critical sections.
+
+static constexpr uint32_t
+    RESTORE_WATCHDOG_STACK_SAMPLE_DIVISOR = 4;
+
+static bool restore_watchdog_stack_valid = false;
+
+static uint32_t restore_watchdog_stack_size = 0;
+static uint32_t restore_watchdog_stack_used = 0;
+static uint32_t restore_watchdog_stack_samples = 0;
+static uint32_t restore_watchdog_stack_errors = 0;
+
+// Persistent watchdog fault latches.
+// Cleared only by firmware restart.
+
+static bool restore_watchdog_mutex_fault = false;
+static bool restore_watchdog_schedule_fault = false;
+static bool restore_watchdog_timing_fault = false;
+
+// Expiration metadata is protected by restore_mutex.
+
+static uint32_t restore_watchdog_expirations = 0;
+static uint32_t restore_command_expirations = 0;
+static uint32_t restore_health_invalidations = 0;
+static uint32_t restore_infrastructure_invalidations = 0;
+
+static const char *restore_last_expiration_reason = "NONE";
+
+// Record an unexpected mutex failure.
+//
+// Do not acquire restore_mutex or modify
+// session state from this function.
+
+static void restore_latch_mutex_fault()
+{
+    irqstate_t flags = enter_critical_section();
+
+    restore_watchdog_mutex_errors++;
+    restore_watchdog_mutex_fault = true;
+
+    leave_critical_section(flags);
+}
 
 static void restore_reset()
 {
@@ -657,6 +754,688 @@ static const char *restore_expire_if_needed(
     }
 
     return reason;
+}
+
+// DiagFRAM06C1B-2B: Autonomous session expiration.
+//
+// Runs in NuttX LPWORK context.
+// No physical FRAM access or console output.
+
+static bool restore_watchdog_timestamp_invalid(
+    hrt_abstime now,
+    hrt_abstime previous)
+{
+    if (now < previous) {
+        return true;
+    }
+
+    return (now - previous) >=
+           RESTORE_WATCHDOG_STALE_US;
+}
+
+// Caller must hold a critical section.
+//
+// Evaluate watchdog timestamps without modifying
+// session state.
+
+static bool restore_watchdog_timing_invalid_locked(
+    hrt_abstime now)
+{
+    if (!restore_watchdog_running) {
+        return false;
+    }
+
+    const hrt_abstime callback_reference =
+        restore_watchdog_seen_callback ?
+        restore_watchdog_heartbeat :
+        restore_watchdog_started_at;
+
+    const hrt_abstime check_reference =
+        restore_watchdog_seen_check ?
+        restore_watchdog_last_check :
+        restore_watchdog_started_at;
+
+    return restore_watchdog_timestamp_invalid(
+               now, callback_reference) ||
+           restore_watchdog_timestamp_invalid(
+               now, check_reference);
+}
+
+// Sample the current LPWORK thread's stack high-water mark.
+//
+// Do not call while holding restore_mutex or a critical
+// section. The TCB pointer is local to this function.
+
+static void restore_watchdog_sample_stack()
+{
+    size_t capacity = 0;
+    size_t used = 0;
+    bool valid = false;
+
+#if defined(CONFIG_STACK_COLORATION)
+
+    struct tcb_s *tcb = nxsched_get_tcb(getpid());
+
+    if (tcb != nullptr) {
+
+        capacity = tcb->adj_stack_size;
+
+        if (capacity > 0 && capacity <= UINT32_MAX) {
+
+            used = up_check_tcbstack(tcb);
+
+            valid = used > 0 && used <= capacity;
+        }
+    }
+
+#endif
+
+    irqstate_t flags = enter_critical_section();
+
+    if (!valid ||
+        (restore_watchdog_stack_samples != 0 &&
+         capacity != restore_watchdog_stack_size)) {
+
+        restore_watchdog_stack_errors++;
+        restore_watchdog_stack_valid = false;
+
+    } else {
+
+        restore_watchdog_stack_size =
+            (uint32_t)capacity;
+
+        if (used > restore_watchdog_stack_used) {
+
+            restore_watchdog_stack_used =
+                (uint32_t)used;
+        }
+
+        restore_watchdog_stack_samples++;
+
+        restore_watchdog_stack_valid =
+            restore_watchdog_stack_errors == 0;
+    }
+
+    leave_critical_section(flags);
+}
+
+static void restore_watchdog_callback(void *arg)
+{
+    (void)arg;
+
+    const hrt_abstime now = hrt_absolute_time();
+
+    irqstate_t flags = enter_critical_section();
+
+    if (restore_watchdog_timing_invalid_locked(now)) {
+        restore_watchdog_timing_fault = true;
+    }
+
+    restore_watchdog_heartbeat = now;
+    restore_watchdog_seen_callback = true;
+
+    restore_watchdog_callbacks++;
+
+    const bool sample_stack =
+        ((restore_watchdog_callbacks - 1U) %
+         RESTORE_WATCHDOG_STACK_SAMPLE_DIVISOR) == 0;
+
+    leave_critical_section(flags);
+
+    const int lock_result =
+        pthread_mutex_trylock(&restore_mutex);
+
+    if (lock_result == 0) {
+
+        const char *fault_reason = nullptr;
+
+        flags = enter_critical_section();
+
+        if (restore_watchdog_schedule_fault) {
+            fault_reason = "Watchdog scheduling failure";
+
+        } else if (restore_watchdog_mutex_fault) {
+            fault_reason = "Watchdog mutex failure";
+
+        } else if (restore_watchdog_timing_fault) {
+            fault_reason = "Watchdog timing failure";
+        }
+
+        leave_critical_section(flags);
+
+        if (fault_reason != nullptr) {
+
+            if (restore_state != RestoreState::Idle) {
+
+                restore_reset();
+
+                restore_health_invalidations++;
+                restore_last_expiration_reason =
+                    fault_reason;
+            }
+
+        } else {
+
+            const char *reason =
+                restore_expire_if_needed(
+                    hrt_absolute_time());
+
+            if (reason != nullptr) {
+                restore_watchdog_expirations++;
+                restore_last_expiration_reason =
+                    reason;
+            }
+        }
+
+        const hrt_abstime checked_at =
+            hrt_absolute_time();
+
+        const int unlock_result =
+            pthread_mutex_unlock(&restore_mutex);
+
+        flags = enter_critical_section();
+
+        if (unlock_result == 0) {
+
+            const hrt_abstime check_reference =
+                restore_watchdog_seen_check ?
+                restore_watchdog_last_check :
+                restore_watchdog_started_at;
+
+            if (restore_watchdog_timestamp_invalid(
+                    checked_at,
+                    check_reference)) {
+
+                restore_watchdog_timing_fault = true;
+            }
+
+            if (restore_watchdog_timestamp_invalid(
+                    checked_at, now)) {
+
+                restore_watchdog_timing_fault = true;
+            }
+
+            restore_watchdog_last_check = checked_at;
+            restore_watchdog_seen_check = true;
+            restore_watchdog_checks++;
+
+        } else {
+            restore_watchdog_mutex_errors++;
+            restore_watchdog_mutex_fault = true;
+        }
+
+        leave_critical_section(flags);
+
+    } else {
+
+        flags = enter_critical_section();
+
+        if (lock_result == EBUSY) {
+            restore_watchdog_lock_misses++;
+
+        } else {
+            restore_watchdog_mutex_errors++;
+            restore_watchdog_mutex_fault = true;
+        }
+
+        leave_critical_section(flags);
+    }
+
+    // Reschedule only after releasing the restore mutex
+    // and leaving all critical sections.
+
+    const int ret = work_queue(
+        LPWORK,
+        &restore_watchdog_work,
+        restore_watchdog_callback,
+        nullptr,
+        MSEC2TICK(RESTORE_WATCHDOG_INTERVAL_MS));
+
+    flags = enter_critical_section();
+
+    if (ret != 0) {
+        restore_watchdog_running = false;
+        restore_watchdog_schedule_errors++;
+        restore_watchdog_schedule_fault = true;
+    }
+
+    leave_critical_section(flags);
+
+    // Stack measurement is observational and occurs
+    // outside the restore mutex and critical sections.
+
+    if (sample_stack) {
+        restore_watchdog_sample_stack();
+    }
+}
+
+// Consistent snapshot of watchdog metadata.
+
+struct RestoreWatchdogSnapshot {
+    bool running;
+    bool seen_callback;
+    bool seen_check;
+
+    bool mutex_fault;
+    bool schedule_fault;
+    bool timing_fault;
+
+    hrt_abstime started_at;
+    hrt_abstime heartbeat;
+    hrt_abstime last_check;
+
+    uint32_t callbacks;
+    uint32_t checks;
+    uint32_t lock_misses;
+    uint32_t mutex_errors;
+    uint32_t schedule_errors;
+
+    bool stack_valid;
+
+    uint32_t stack_size;
+    uint32_t stack_used;
+    uint32_t stack_samples;
+    uint32_t stack_errors;
+};
+
+static RestoreWatchdogSnapshot restore_watchdog_snapshot()
+{
+    RestoreWatchdogSnapshot snapshot {};
+
+    irqstate_t flags = enter_critical_section();
+
+    snapshot.running = restore_watchdog_running;
+    snapshot.seen_callback = restore_watchdog_seen_callback;
+    snapshot.seen_check = restore_watchdog_seen_check;
+
+    snapshot.mutex_fault = restore_watchdog_mutex_fault;
+    snapshot.schedule_fault = restore_watchdog_schedule_fault;
+    snapshot.timing_fault = restore_watchdog_timing_fault;
+
+    snapshot.started_at = restore_watchdog_started_at;
+    snapshot.heartbeat = restore_watchdog_heartbeat;
+    snapshot.last_check = restore_watchdog_last_check;
+
+    snapshot.callbacks = restore_watchdog_callbacks;
+    snapshot.checks = restore_watchdog_checks;
+    snapshot.lock_misses = restore_watchdog_lock_misses;
+    snapshot.mutex_errors = restore_watchdog_mutex_errors;
+    snapshot.schedule_errors = restore_watchdog_schedule_errors;
+
+    snapshot.stack_valid = restore_watchdog_stack_valid;
+    snapshot.stack_size = restore_watchdog_stack_size;
+    snapshot.stack_used = restore_watchdog_stack_used;
+    snapshot.stack_samples = restore_watchdog_stack_samples;
+    snapshot.stack_errors = restore_watchdog_stack_errors;
+
+    leave_critical_section(flags);
+
+    return snapshot;
+}
+
+static const char *restore_watchdog_health_reason(
+    const RestoreWatchdogSnapshot &snapshot,
+    hrt_abstime now)
+{
+    if (snapshot.schedule_fault) {
+        return "Watchdog scheduling failure";
+    }
+
+    if (snapshot.mutex_fault) {
+        return "Watchdog mutex failure";
+    }
+
+    if (snapshot.timing_fault) {
+        return "Watchdog timing failure";
+    }
+
+    if (!snapshot.running) {
+        return "Watchdog not running";
+    }
+
+    if (!snapshot.seen_callback) {
+        return "Watchdog awaiting first callback";
+    }
+
+    if (!snapshot.seen_check) {
+        return "Watchdog awaiting first expiration check";
+    }
+
+    if (now < snapshot.heartbeat ||
+        now < snapshot.last_check) {
+
+        return "Invalid watchdog timestamp";
+    }
+
+    if ((now - snapshot.heartbeat) >=
+        RESTORE_WATCHDOG_STALE_US) {
+
+        return "Watchdog heartbeat stale";
+    }
+
+    if ((now - snapshot.last_check) >=
+        RESTORE_WATCHDOG_STALE_US) {
+
+        return "Watchdog expiration check stale";
+    }
+
+    return nullptr;
+}
+
+// Caller must hold restore_mutex.
+//
+// Start the persistent watchdog once per firmware boot.
+// Do not restart a failed watchdog automatically.
+
+static int restore_watchdog_start()
+{
+    const RestoreWatchdogSnapshot snapshot =
+        restore_watchdog_snapshot();
+
+    if (snapshot.schedule_fault ||
+        snapshot.mutex_fault ||
+        snapshot.timing_fault) {
+
+        printf("WATCHDOG_START_REJECTED: Latched failure\n");
+        return 1;
+    }
+
+    if (snapshot.running) {
+        printf("WATCHDOG_ALREADY_STARTED\n");
+        return 0;
+    }
+
+    if (restore_state != RestoreState::Idle) {
+        printf("WATCHDOG_START_REJECTED: Active session\n");
+        return 1;
+    }
+
+    const hrt_abstime started_at =
+        hrt_absolute_time();
+
+    irqstate_t flags = enter_critical_section();
+
+    restore_watchdog_started_at = started_at;
+    restore_watchdog_running = true;
+
+    leave_critical_section(flags);
+
+    const int ret = work_queue(
+        LPWORK,
+        &restore_watchdog_work,
+        restore_watchdog_callback,
+        nullptr,
+        MSEC2TICK(RESTORE_WATCHDOG_INTERVAL_MS));
+
+    if (ret != 0) {
+
+        flags = enter_critical_section();
+
+        restore_watchdog_running = false;
+        restore_watchdog_schedule_errors++;
+        restore_watchdog_schedule_fault = true;
+
+        leave_critical_section(flags);
+
+        printf("WATCHDOG_START_FAILED=%d\n", ret);
+        return 1;
+    }
+
+    printf("WATCHDOG_STARTED\n");
+    printf("WATCHDOG_INTERVAL_MS=%u\n",
+           RESTORE_WATCHDOG_INTERVAL_MS);
+
+    printf("WRITE_ENABLED=0\n");
+
+    return 0;
+}
+
+// Caller must hold restore_mutex.
+//
+// Invalidate any active session when watchdog health
+// cannot be established.
+
+// Capture a consistent watchdog timestamp and
+// latch any detected timing failure.
+
+static const char *restore_watchdog_check_health(
+    hrt_abstime &checked_at)
+{
+    irqstate_t flags = enter_critical_section();
+
+    checked_at = hrt_absolute_time();
+
+    if (restore_watchdog_timing_invalid_locked(
+            checked_at)) {
+
+        restore_watchdog_timing_fault = true;
+    }
+
+    const RestoreWatchdogSnapshot snapshot =
+        restore_watchdog_snapshot();
+
+    leave_critical_section(flags);
+
+    return restore_watchdog_health_reason(
+        snapshot, checked_at);
+}
+
+static const char *restore_watchdog_enforce_health(
+    hrt_abstime &checked_at)
+{
+    const char *reason =
+        restore_watchdog_check_health(checked_at);
+
+    if (reason != nullptr &&
+        restore_state != RestoreState::Idle) {
+
+        restore_reset();
+
+        restore_health_invalidations++;
+        restore_last_expiration_reason = reason;
+    }
+
+    return reason;
+}
+
+static const char *restore_watchdog_enforce_health()
+{
+    hrt_abstime checked_at = 0;
+
+    return restore_watchdog_enforce_health(
+        checked_at);
+}
+
+// Caller must hold restore_mutex.
+//
+// Use one accepted timestamp for watchdog health,
+// session deadline validation and activity refresh.
+
+static const char *restore_command_guard(
+    hrt_abstime &accepted_at)
+{
+    const char *reason =
+        restore_watchdog_enforce_health(
+            accepted_at);
+
+    if (reason != nullptr) {
+        return reason;
+    }
+
+    reason = restore_expire_if_needed(
+        accepted_at);
+
+    if (reason != nullptr) {
+
+        restore_command_expirations++;
+        restore_last_expiration_reason = reason;
+
+        return reason;
+    }
+
+    return nullptr;
+}
+
+// Caller must hold restore_mutex.
+//
+// Invalidate an active session following an
+// infrastructure failure.
+
+static void restore_invalidate_infrastructure_locked(
+    const char *reason)
+{
+    if (restore_state != RestoreState::Idle) {
+
+        restore_reset();
+
+        restore_infrastructure_invalidations++;
+        restore_last_expiration_reason = reason;
+    }
+}
+
+// Use from command dispatch when restore_mutex
+// is not already held.
+
+static void restore_invalidate_infrastructure(
+    const char *reason)
+{
+    RestoreLock lock;
+
+    if (!lock.locked()) {
+        PX4_ERR("FRAM RESTORE: Mutex acquisition failed");
+        return;
+    }
+
+    restore_invalidate_infrastructure_locked(reason);
+}
+
+// Return elapsed milliseconds without unsigned underflow.
+
+static uint64_t restore_age_ms(
+    hrt_abstime now,
+    hrt_abstime timestamp)
+{
+    if (now < timestamp) {
+        return 0;
+    }
+
+    return (uint64_t)((now - timestamp) / 1000ULL);
+}
+
+// Caller must hold restore_mutex.
+//
+// Report watchdog health and persistent diagnostics.
+
+static void restore_watchdog_print_status()
+{
+    const RestoreWatchdogSnapshot snapshot =
+        restore_watchdog_snapshot();
+
+    const hrt_abstime now = hrt_absolute_time();
+
+    const char *reason =
+        restore_watchdog_health_reason(snapshot, now);
+
+    printf("WATCHDOG_RUNNING=%u\n",
+           snapshot.running ? 1U : 0U);
+
+    printf("WATCHDOG_HEALTHY=%u\n",
+           reason == nullptr ? 1U : 0U);
+
+    printf("WATCHDOG_HEALTH_REASON=%s\n",
+           reason == nullptr ? "NONE" : reason);
+
+    printf("WATCHDOG_MUTEX_FAULT=%u\n",
+           snapshot.mutex_fault ? 1U : 0U);
+
+    printf("WATCHDOG_SCHEDULE_FAULT=%u\n",
+           snapshot.schedule_fault ? 1U : 0U);
+
+    printf("WATCHDOG_TIMING_FAULT=%u\n",
+           snapshot.timing_fault ? 1U : 0U);
+
+    printf("WATCHDOG_INTERVAL_MS=%u\n",
+           RESTORE_WATCHDOG_INTERVAL_MS);
+
+    printf("WATCHDOG_STALE_MS=%" PRIu64 "\n",
+           (uint64_t)(RESTORE_WATCHDOG_STALE_US / 1000ULL));
+
+    printf("WATCHDOG_SEEN_CALLBACK=%u\n",
+           snapshot.seen_callback ? 1U : 0U);
+
+    printf("WATCHDOG_SEEN_CHECK=%u\n",
+           snapshot.seen_check ? 1U : 0U);
+
+    printf("WATCHDOG_HEARTBEAT_AGE_MS=%" PRIu64 "\n",
+           snapshot.seen_callback ?
+           restore_age_ms(now, snapshot.heartbeat) :
+           (uint64_t)0);
+
+    printf("WATCHDOG_CHECK_AGE_MS=%" PRIu64 "\n",
+           snapshot.seen_check ?
+           restore_age_ms(now, snapshot.last_check) :
+           (uint64_t)0);
+
+    printf("WATCHDOG_CALLBACKS=%" PRIu32 "\n",
+           snapshot.callbacks);
+
+    printf("WATCHDOG_CHECKS=%" PRIu32 "\n",
+           snapshot.checks);
+
+    printf("WATCHDOG_LOCK_MISSES=%" PRIu32 "\n",
+           snapshot.lock_misses);
+
+    printf("WATCHDOG_MUTEX_ERRORS=%" PRIu32 "\n",
+           snapshot.mutex_errors);
+
+    printf("WATCHDOG_SCHEDULE_ERRORS=%" PRIu32 "\n",
+           snapshot.schedule_errors);
+
+    const uint32_t stack_free =
+        snapshot.stack_used <= snapshot.stack_size ?
+        snapshot.stack_size - snapshot.stack_used : 0;
+
+    const uint32_t stack_percent =
+        snapshot.stack_size != 0 ?
+        (uint32_t)(((uint64_t)snapshot.stack_used * 100ULL +
+                snapshot.stack_size - 1ULL) /
+                snapshot.stack_size) : 0;
+
+    printf("WATCHDOG_STACK_VALID=%u\n",
+        snapshot.stack_valid ? 1U : 0U);
+
+    printf("WATCHDOG_STACK_SIZE_BYTES=%" PRIu32 "\n",
+        snapshot.stack_size);
+
+    printf("WATCHDOG_STACK_USED_BYTES=%" PRIu32 "\n",
+        snapshot.stack_used);
+
+    printf("WATCHDOG_STACK_FREE_BYTES=%" PRIu32 "\n",
+        stack_free);
+
+    printf("WATCHDOG_STACK_PEAK_PERCENT=%" PRIu32 "\n",
+        stack_percent);
+
+    printf("WATCHDOG_STACK_SAMPLES=%" PRIu32 "\n",
+        snapshot.stack_samples);
+
+    printf("WATCHDOG_STACK_ERRORS=%" PRIu32 "\n",
+        snapshot.stack_errors);
+
+    printf("WATCHDOG_EXPIRATIONS=%" PRIu32 "\n",
+           restore_watchdog_expirations);
+
+    printf("COMMAND_EXPIRATIONS=%" PRIu32 "\n",
+           restore_command_expirations);
+
+    printf("HEALTH_INVALIDATIONS=%" PRIu32 "\n",
+           restore_health_invalidations);
+
+    printf("INFRASTRUCTURE_INVALIDATIONS=%" PRIu32 "\n",
+           restore_infrastructure_invalidations);
+
+    printf("LAST_EXPIRATION_REASON=%s\n",
+           restore_last_expiration_reason);
 }
 
 static const char *restore_state_name()
@@ -830,11 +1609,17 @@ static int mtd_restore(
     }
 
     const char *expired =
-	restore_expire_if_needed(hrt_absolute_time());
+        restore_expire_if_needed(hrt_absolute_time());
 
     if (expired != nullptr) {
-	printf("RESTORE_EXPIRED: %s\n", expired);
+        restore_command_expirations++;
+        restore_last_expiration_reason = expired;
+
+        printf("RESTORE_EXPIRED: %s\n", expired);
     }
+
+    const char *watchdog_error =
+        restore_watchdog_enforce_health();
 
     if (argc < 1) {
         return restore_reject("Missing subcommand");
@@ -844,6 +1629,13 @@ static int mtd_restore(
 
     const bool is_begin = strcmp(cmd, "begin") == 0;
     const bool is_status = strcmp(cmd, "status") == 0;
+
+    // Status remains available even when the
+    // watchdog is unhealthy.
+
+    if (!is_status && watchdog_error != nullptr) {
+        return restore_reject(watchdog_error);
+    }
 
     // All other commands require ownership.
     if (!is_begin && !is_status) {
@@ -859,9 +1651,8 @@ static int mtd_restore(
 
     if (!restore_geometry_valid(instance)) {
 
-        if (!is_begin && !is_status) {
-            return restore_fail("Invalid raw geometry");
-        }
+        restore_invalidate_infrastructure_locked(
+            "Invalid raw geometry");
 
         return restore_reject("Invalid raw geometry");
     }
@@ -882,12 +1673,21 @@ static int mtd_restore(
 
         restore_reset();
 
+        hrt_abstime accepted_at = 0;
+
+        const char *guard_error =
+            restore_command_guard(accepted_at);
+
+        if (guard_error != nullptr) {
+            return restore_reject(guard_error);
+        }
+
         memcpy(restore_token,
                argv[1],
                RESTORE_TOKEN_LENGTH + 1);
 
-	restore_started_at = hrt_absolute_time();
-	restore_last_activity_at = restore_started_at;
+        restore_started_at = accepted_at;
+        restore_last_activity_at = accepted_at;
 
 	restore_state = RestoreState::Receiving;
 
@@ -941,23 +1741,25 @@ static int mtd_restore(
 	const bool active =
 	    restore_state != RestoreState::Idle;
 
-	printf("SESSION_AGE_MS=%" PRIu64 "\n",
-	       active ?
-	       (uint64_t)((now - restore_started_at) / 1000ULL) :
-	       (uint64_t)0);
+        printf("SESSION_AGE_MS=%" PRIu64 "\n",
+               active ?
+               restore_age_ms(now, restore_started_at) :
+               (uint64_t)0);
 
-	printf("SESSION_IDLE_MS=%" PRIu64 "\n",
-	       active ?
-	       (uint64_t)((now - restore_last_activity_at) / 1000ULL) :
-	       (uint64_t)0);
+        printf("SESSION_IDLE_MS=%" PRIu64 "\n",
+               active ?
+               restore_age_ms(now, restore_last_activity_at) :
+               (uint64_t)0);
 
 	printf("IDLE_TIMEOUT_MS=%" PRIu64 "\n",
 	       (uint64_t)(RESTORE_IDLE_TIMEOUT_US / 1000ULL));
 
-	printf("MAX_LIFETIME_MS=%" PRIu64 "\n",
-	       (uint64_t)(RESTORE_MAX_LIFETIME_US / 1000ULL));
+        printf("MAX_LIFETIME_MS=%" PRIu64 "\n",
+               (uint64_t)(RESTORE_MAX_LIFETIME_US / 1000ULL));
 
-	printf("WRITE_ENABLED=0\n");
+        restore_watchdog_print_status();
+
+        printf("WRITE_ENABLED=0\n");
 
         return 0;
     }
@@ -1003,13 +1805,22 @@ static int mtd_restore(
             data[i] = (uint8_t)((high << 4) | low);
         }
 
+        hrt_abstime accepted_at = 0;
+
+        const char *guard_error =
+            restore_command_guard(accepted_at);
+
+        if (guard_error != nullptr) {
+            return restore_reject(guard_error);
+        }
+
         memcpy(&restore_image[index * RESTORE_BLOCK_SIZE],
                data, RESTORE_BLOCK_SIZE);
 
 	restore_bitmap[byte_index] |= mask;
 	restore_received++;
 
-	restore_last_activity_at = hrt_absolute_time();
+        restore_last_activity_at = accepted_at;
 
 	printf("RESTORE_ACK=%04u\n", index);
 
@@ -1043,6 +1854,15 @@ static int mtd_restore(
             RESTORE_CAPACITY,
             0);
 
+        hrt_abstime accepted_at = 0;
+
+        const char *guard_error =
+            restore_command_guard(accepted_at);
+
+        if (guard_error != nullptr) {
+            return restore_reject(guard_error);
+        }
+
         if (restore_crc != RESTORE_EXPECTED_CRC) {
 
             printf("RECEIVED_CRC32=%08lx\n",
@@ -1051,7 +1871,7 @@ static int mtd_restore(
             return restore_fail("CRC32 mismatch");
         }
 
-	restore_last_activity_at = hrt_absolute_time();
+        restore_last_activity_at = accepted_at;
 
 	restore_state = RestoreState::Validated;
 
@@ -1139,6 +1959,14 @@ static void print_usage()
         PRINT_MODULE_USAGE_COMMAND_DESCR("status", "Print status information");
         PRINT_MODULE_USAGE_COMMAND_DESCR("verify", "Perform read-only FRAM verification");
         PRINT_MODULE_USAGE_COMMAND_DESCR("stats", "Print RAMTRON driver statistics");
+
+#if defined(PX4_DIAG_FRAM_WRITETEST)
+        PRINT_MODULE_USAGE_COMMAND_DESCR("dump", "Dump raw FRAM image");
+        PRINT_MODULE_USAGE_COMMAND_DESCR("restore", "SRAM-only restore staging");
+        PRINT_MODULE_USAGE_COMMAND_DESCR("watchdog", "Start restore watchdog");
+        PRINT_MODULE_USAGE_PARAM_COMMENT("Watchdog usage: mtd watchdog start");
+#endif
+
         PRINT_MODULE_USAGE_COMMAND_DESCR("readtest", "Perform read test");
         PRINT_MODULE_USAGE_COMMAND_DESCR("rwtest", "Perform read-write test");
 
@@ -1152,7 +1980,8 @@ static void print_usage()
 #else
 
 #if defined(PX4_DIAG_FRAM_WRITETEST)
-    printf("mtd status | verify | stats | dump | restore\n");
+    printf("mtd status | verify | stats | dump | restore | watchdog\n");
+    printf("Watchdog usage: mtd watchdog start\n");
 #else
     printf("mtd status | verify | stats\n");
 #endif
@@ -1358,11 +2187,16 @@ int mtd_main(int argc, char *argv[])
 
     // Restoration arguments must not be reordered
     // or interpreted as general MTD options.
+
     const bool direct_restore =
         argc > 1 &&
         strcmp(argv[1], "restore") == 0;
 
-    if (!direct_restore) {
+    const bool direct_watchdog =
+        argc > 1 &&
+        strcmp(argv[1], "watchdog") == 0;
+
+    if (!direct_restore && !direct_watchdog) {
 
 #endif
 
@@ -1392,9 +2226,21 @@ int mtd_main(int argc, char *argv[])
                 px4_mtd_get_instances(&num_instances);
 
         if (instances == nullptr) {
-                PX4_ERR("Driver not running");
-                return -1;
+
+#if defined(PX4_DIAG_FRAM_WRITETEST)
+            restore_invalidate_infrastructure("MTD driver unavailable");
+#endif
+
+            PX4_ERR("Driver not running");
+            return -1;
         }
+
+#if defined(PX4_DIAG_FRAM_WRITETEST)
+        if (num_instances == 0) {
+            restore_invalidate_infrastructure(
+                "No MTD instances available");
+        }
+#endif
 
         if (instance < 0 || (unsigned)instance >= num_instances) {
                 PX4_ERR("invalid instance");
@@ -1402,20 +2248,31 @@ int mtd_main(int argc, char *argv[])
         }
 
         if (instances[instance] == nullptr) {
-                PX4_ERR("Invalid MTD instance");
-                return 1;
+
+#if defined(PX4_DIAG_FRAM_WRITETEST)
+            if (instance == 0) {
+                restore_invalidate_infrastructure(
+                    "MTD instance unavailable");
+            }
+#endif
+
+            PX4_ERR("Invalid MTD instance");
+            return 1;
         }
 
 #if defined(PX4_DIAG_FRAM_WRITETEST)
 
-    // DiagFRAM06A: Read-only command allowlist.
+    // Diagnostic command allowlist.
+    // Physical FRAM writes remain prohibited.
+
     const char *cmd = argv[myoptind];
 
     if (strcmp(cmd, "status") != 0 &&
         strcmp(cmd, "stats") != 0 &&
         strcmp(cmd, "verify") != 0 &&
         strcmp(cmd, "dump") != 0 &&
-        strcmp(cmd, "restore") != 0) {
+        strcmp(cmd, "restore") != 0 &&
+        strcmp(cmd, "watchdog") != 0) {
 
         PX4_ERR("FRAM DIAG: Command prohibited");
         return 1;
@@ -1430,8 +2287,14 @@ int mtd_main(int argc, char *argv[])
             instances[instance]->n_partitions_current != 0 ||
             instances[instance]->mtd_dev == nullptr) {
 
+            if (instance == 0) {
+                restore_invalidate_infrastructure(
+                    "Raw isolation not established");
+            }
+
             PX4_ERR("FRAM DIAG: Raw isolation not established");
             return 1;
+
         }
     }
 
@@ -1462,6 +2325,39 @@ int mtd_main(int argc, char *argv[])
                 }
 
 #if defined(PX4_DIAG_FRAM_WRITETEST)
+
+    if (!strcmp(argv[myoptind], "watchdog")) {
+
+        RestoreLock lock;
+
+        if (!lock.locked()) {
+            PX4_ERR("FRAM WATCHDOG: Mutex acquisition failed");
+            return 1;
+        }
+
+        if (!direct_watchdog) {
+            PX4_ERR("Use mtd watchdog start without options");
+            return 1;
+        }
+
+        if (argc - myoptind != 2 ||
+            strcmp(argv[myoptind + 1], "start") != 0) {
+
+            PX4_ERR("Usage: mtd watchdog start");
+            return 1;
+        }
+
+        if (!restore_geometry_valid(*instances[instance])) {
+
+            restore_invalidate_infrastructure_locked(
+                "Invalid raw geometry");
+
+            PX4_ERR("FRAM WATCHDOG: Invalid raw geometry");
+            return 1;
+        }
+
+        return restore_watchdog_start();
+    }
 
     if (!strcmp(argv[myoptind], "dump")) {
         return mtd_dump(*instances[instance]);

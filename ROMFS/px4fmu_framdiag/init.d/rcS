@@ -1,13 +1,13 @@
 #!/bin/sh
 #
-# DiagFRAM06C1A-R1 - Isolated FRAM diagnostics
+# DiagFRAM06C1B-2B - Isolated FRAM diagnostics
 # Bench diagnostic firmware only.
 #
 
 set +e
 
 echo "================================"
-echo "DiagFRAM06C1B-1"
+echo "DiagFRAM06C1B-2B"
 echo "RAW FRAM ISOLATION"
 echo "BENCH DIAGNOSTIC FIRMWARE ONLY"
 echo "================================"
@@ -16,6 +16,10 @@ ver all
 mtd status
 mtd stats
 mtd verify
+
+echo "Starting restore watchdog"
+
+mtd watchdog start
 
 echo "================================"
 echo "Diagnostic startup complete"
