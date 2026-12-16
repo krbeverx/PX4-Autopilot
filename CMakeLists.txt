@@ -184,9 +184,17 @@ include(kconfig)
 
 # DiagFRAM06: Isolated FRAM diagnostic firmware
 if("${PX4_BOARD}" STREQUAL "px4_fmu-v2"
-   AND "${PX4_BOARD_LABEL}" STREQUAL "framdiag")
+   AND ("${PX4_BOARD_LABEL}" STREQUAL "framdiag"
+        OR "${PX4_BOARD_LABEL}" STREQUAL "framfault"))
+
     add_compile_definitions(PX4_DIAG_FRAM_WRITETEST)
     message(STATUS "DiagFRAM06: RAW FRAM ISOLATION ENABLED")
+
+    if("${PX4_BOARD_LABEL}" STREQUAL "framfault")
+        add_compile_definitions(PX4_DIAG_FRAM_FAULT_INJECTION)
+        message(STATUS "DiagFRAM06: FAULT INJECTION ENABLED")
+    endif()
+
 endif()
 
 message(STATUS "PX4 config: ${PX4_CONFIG}")
