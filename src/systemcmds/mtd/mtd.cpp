@@ -668,6 +668,41 @@ static bool restore_fault_schedule_pending = false;
 static uint32_t restore_fault_schedule_injections = 0;
 static int restore_fault_schedule_last_result = 0;
 
+// One-shot heartbeat staleness injection.
+// Protected by short critical sections.
+
+static constexpr hrt_abstime
+    RESTORE_FAULT_HEARTBEAT_AGE_US =
+        2500ULL * 1000ULL;
+
+enum class RestoreHeartbeatInjection : uint8_t {
+    None,
+    Callback,
+    Foreground
+};
+
+static RestoreHeartbeatInjection
+    restore_fault_heartbeat_pending =
+        RestoreHeartbeatInjection::None;
+
+static uint32_t
+    restore_fault_heartbeat_callback_injections = 0;
+
+static uint32_t
+    restore_fault_heartbeat_foreground_injections = 0;
+
+static uint32_t
+    restore_fault_heartbeat_skipped = 0;
+
+static hrt_abstime
+    restore_fault_heartbeat_original_age = 0;
+
+static hrt_abstime
+    restore_fault_heartbeat_injected_age = 0;
+
+static hrt_abstime
+    restore_fault_heartbeat_check_age = 0;
+
 #endif // PX4_DIAG_FRAM_FAULT_INJECTION
 
 // LPWORK stack high-water diagnostics.
@@ -953,6 +988,72 @@ static bool restore_fault_consume_schedule()
     return inject;
 }
 
+// Consume a heartbeat injection for the specified path.
+//
+// Caller must hold a critical section.
+//
+// Modify only the recorded heartbeat timestamp.
+// Do not latch faults directly or modify session state.
+
+static bool restore_fault_consume_heartbeat_locked(
+    RestoreHeartbeatInjection mode,
+    hrt_abstime now)
+{
+    if (mode == RestoreHeartbeatInjection::None ||
+        restore_fault_heartbeat_pending != mode) {
+
+        return false;
+    }
+
+    // Consume the request exactly once, even if its
+    // preconditions are no longer satisfied.
+
+    restore_fault_heartbeat_pending =
+        RestoreHeartbeatInjection::None;
+
+    if (!restore_watchdog_running ||
+        !restore_watchdog_seen_callback ||
+        !restore_watchdog_seen_check ||
+        restore_watchdog_mutex_fault ||
+        restore_watchdog_schedule_fault ||
+        restore_watchdog_timing_fault ||
+        restore_fault_schedule_pending ||
+        now < RESTORE_FAULT_HEARTBEAT_AGE_US ||
+        restore_watchdog_timing_invalid_locked(now)) {
+
+        restore_fault_heartbeat_skipped++;
+
+        return false;
+    }
+
+    // Existing timing validation has established that
+    // both timestamps are valid and below the stale
+    // threshold. Record the evidence before injection.
+
+    restore_fault_heartbeat_original_age =
+        now - restore_watchdog_heartbeat;
+
+    restore_fault_heartbeat_check_age =
+        now - restore_watchdog_last_check;
+
+    restore_watchdog_heartbeat =
+        now - RESTORE_FAULT_HEARTBEAT_AGE_US;
+
+    restore_fault_heartbeat_injected_age =
+        now - restore_watchdog_heartbeat;
+
+    if (mode == RestoreHeartbeatInjection::Callback) {
+
+        restore_fault_heartbeat_callback_injections++;
+
+    } else {
+
+        restore_fault_heartbeat_foreground_injections++;
+    }
+
+    return true;
+}
+
 #endif // PX4_DIAG_FRAM_FAULT_INJECTION
 
 static void restore_watchdog_callback(void *arg)
@@ -962,6 +1063,12 @@ static void restore_watchdog_callback(void *arg)
     const hrt_abstime now = hrt_absolute_time();
 
     irqstate_t flags = enter_critical_section();
+
+#if defined(PX4_DIAG_FRAM_FAULT_INJECTION)
+    restore_fault_consume_heartbeat_locked(
+        RestoreHeartbeatInjection::Callback,
+        now);
+#endif
 
     if (restore_watchdog_timing_invalid_locked(now)) {
         restore_watchdog_timing_fault = true;
@@ -1148,6 +1255,16 @@ struct RestoreWatchdogSnapshot {
     bool fault_schedule_pending;
     uint32_t fault_schedule_injections;
     int fault_schedule_last_result;
+
+    RestoreHeartbeatInjection fault_heartbeat_pending;
+
+    uint32_t fault_heartbeat_callback_injections;
+    uint32_t fault_heartbeat_foreground_injections;
+    uint32_t fault_heartbeat_skipped;
+
+    hrt_abstime fault_heartbeat_original_age;
+    hrt_abstime fault_heartbeat_injected_age;
+    hrt_abstime fault_heartbeat_check_age;
 #endif
 
     bool stack_valid;
@@ -1200,6 +1317,27 @@ static RestoreWatchdogSnapshot restore_watchdog_snapshot()
 
     snapshot.fault_schedule_last_result =
         restore_fault_schedule_last_result;
+
+    snapshot.fault_heartbeat_pending =
+        restore_fault_heartbeat_pending;
+
+    snapshot.fault_heartbeat_callback_injections =
+        restore_fault_heartbeat_callback_injections;
+
+    snapshot.fault_heartbeat_foreground_injections =
+        restore_fault_heartbeat_foreground_injections;
+
+    snapshot.fault_heartbeat_skipped =
+        restore_fault_heartbeat_skipped;
+
+    snapshot.fault_heartbeat_original_age =
+        restore_fault_heartbeat_original_age;
+
+    snapshot.fault_heartbeat_injected_age =
+        restore_fault_heartbeat_injected_age;
+
+    snapshot.fault_heartbeat_check_age =
+        restore_fault_heartbeat_check_age;
 #endif
 
     snapshot.stack_valid = restore_watchdog_stack_valid;
@@ -1352,6 +1490,12 @@ static const char *restore_watchdog_check_health(
     irqstate_t flags = enter_critical_section();
 
     checked_at = hrt_absolute_time();
+
+#if defined(PX4_DIAG_FRAM_FAULT_INJECTION)
+    restore_fault_consume_heartbeat_locked(
+        RestoreHeartbeatInjection::Foreground,
+        checked_at);
+#endif
 
     if (restore_watchdog_timing_invalid_locked(
             checked_at)) {
@@ -1777,6 +1921,12 @@ static int mtd_fault(
     const bool is_schedule =
         strcmp(argv[0], "schedule") == 0;
 
+    const bool is_heartbeat =
+        strcmp(argv[0], "heartbeat") == 0;
+
+    RestoreHeartbeatInjection heartbeat_mode =
+        RestoreHeartbeatInjection::None;
+
     unsigned hold_ms = 0;
     bool schedule_hold = false;
 
@@ -1822,6 +1972,29 @@ static int mtd_fault(
         } else {
 
             PX4_ERR("Usage: mtd fault schedule once|hold 750");
+            return 1;
+        }
+
+    } else if (is_heartbeat) {
+
+        if (argc != 2) {
+            PX4_ERR("Usage: mtd fault heartbeat callback|foreground");
+            return 1;
+        }
+
+        if (strcmp(argv[1], "callback") == 0) {
+
+            heartbeat_mode =
+                RestoreHeartbeatInjection::Callback;
+
+        } else if (strcmp(argv[1], "foreground") == 0) {
+
+            heartbeat_mode =
+                RestoreHeartbeatInjection::Foreground;
+
+        } else {
+
+            PX4_ERR("Unsupported heartbeat injection mode");
             return 1;
         }
 
@@ -1873,6 +2046,46 @@ static int mtd_fault(
             printf("FAULT_SCHEDULE_LAST_RESULT=%d\n",
                    snapshot.fault_schedule_last_result);
 
+            const char *heartbeat_pending = "UNKNOWN";
+
+            switch (snapshot.fault_heartbeat_pending) {
+            case RestoreHeartbeatInjection::None:
+                heartbeat_pending = "NONE";
+                break;
+
+            case RestoreHeartbeatInjection::Callback:
+                heartbeat_pending = "CALLBACK";
+                break;
+
+            case RestoreHeartbeatInjection::Foreground:
+                heartbeat_pending = "FOREGROUND";
+                break;
+            }
+
+            printf("FAULT_HEARTBEAT_PENDING=%s\n",
+                   heartbeat_pending);
+
+            printf("FAULT_HEARTBEAT_CALLBACK_INJECTIONS=%" PRIu32 "\n",
+                   snapshot.fault_heartbeat_callback_injections);
+
+            printf("FAULT_HEARTBEAT_FOREGROUND_INJECTIONS=%" PRIu32 "\n",
+                   snapshot.fault_heartbeat_foreground_injections);
+
+            printf("FAULT_HEARTBEAT_SKIPPED=%" PRIu32 "\n",
+                   snapshot.fault_heartbeat_skipped);
+
+            printf("FAULT_HEARTBEAT_ORIGINAL_AGE_MS=%" PRIu64 "\n",
+                   (uint64_t)(snapshot.fault_heartbeat_original_age /
+                              1000ULL));
+
+            printf("FAULT_HEARTBEAT_INJECTED_AGE_MS=%" PRIu64 "\n",
+                   (uint64_t)(snapshot.fault_heartbeat_injected_age /
+                              1000ULL));
+
+            printf("FAULT_HEARTBEAT_CHECK_AGE_MS=%" PRIu64 "\n",
+                   (uint64_t)(snapshot.fault_heartbeat_check_age /
+                              1000ULL));
+
             // Observe session state without invoking
             // expiration or watchdog health enforcement.
 
@@ -1907,6 +2120,100 @@ static int mtd_fault(
         health_invalidations_before =
             restore_health_invalidations;
 
+        if (is_heartbeat) {
+
+            irqstate_t flags = enter_critical_section();
+
+            const hrt_abstime now =
+                hrt_absolute_time();
+
+            const bool unavailable =
+                !restore_watchdog_running ||
+                !restore_watchdog_seen_callback ||
+                !restore_watchdog_seen_check ||
+                restore_watchdog_schedule_fault ||
+                restore_watchdog_mutex_fault ||
+                restore_watchdog_timing_fault ||
+                restore_watchdog_timing_invalid_locked(now);
+
+            const bool insufficient_uptime =
+                now < RESTORE_FAULT_HEARTBEAT_AGE_US;
+
+            const bool already_pending =
+                restore_fault_schedule_pending ||
+                restore_fault_heartbeat_pending !=
+                    RestoreHeartbeatInjection::None;
+
+            if (!unavailable &&
+                !insufficient_uptime &&
+                !already_pending) {
+
+                restore_fault_heartbeat_pending =
+                    heartbeat_mode;
+            }
+
+            leave_critical_section(flags);
+
+            if (unavailable) {
+                printf("FAULT_REJECTED: Watchdog unavailable\n");
+                return 1;
+            }
+
+            if (insufficient_uptime) {
+                printf("FAULT_REJECTED: Insufficient HRT uptime\n");
+                return 1;
+            }
+
+            if (already_pending) {
+                printf("FAULT_REJECTED: Injection already pending\n");
+                return 1;
+            }
+
+            if (heartbeat_mode ==
+                RestoreHeartbeatInjection::Callback) {
+
+                printf("FAULT_HEARTBEAT_REQUESTED=CALLBACK\n");
+                printf("WRITE_ENABLED=0\n");
+
+                return 0;
+            }
+
+            // Retain the restore mutex and exercise the
+            // existing foreground health enforcement path.
+
+            const char *heartbeat_reason =
+                restore_watchdog_enforce_health();
+
+            const RestoreWatchdogSnapshot result =
+                restore_watchdog_snapshot();
+
+            const bool injected =
+                result.fault_heartbeat_foreground_injections -
+                before.fault_heartbeat_foreground_injections == 1U;
+
+            printf("FAULT_HEARTBEAT_REQUESTED=FOREGROUND\n");
+
+            printf("FAULT_HEARTBEAT_INJECTED=%u\n",
+                   injected ? 1U : 0U);
+
+            printf("FAULT_HEARTBEAT_TIMING_LATCHED=%u\n",
+                   result.timing_fault ? 1U : 0U);
+
+            printf("FAULT_HEARTBEAT_HEALTH_REASON=%s\n",
+                   heartbeat_reason == nullptr ?
+                   "NONE" : heartbeat_reason);
+
+            printf("FAULT_HEALTH_INVALIDATION_DELTA=%" PRIu32 "\n",
+                   restore_health_invalidations -
+                   health_invalidations_before);
+
+            printf("WRITE_ENABLED=0\n");
+
+            return injected &&
+                   result.timing_fault &&
+                   heartbeat_reason != nullptr ? 0 : 1;
+        }
+
         if (is_schedule) {
 
             irqstate_t flags = enter_critical_section();
@@ -1918,7 +2225,9 @@ static int mtd_fault(
                 restore_watchdog_timing_fault;
 
             const bool already_pending =
-                restore_fault_schedule_pending;
+                restore_fault_schedule_pending ||
+                restore_fault_heartbeat_pending !=
+                    RestoreHeartbeatInjection::None;
 
             if (!unavailable && !already_pending) {
                 restore_fault_schedule_pending = true;
@@ -2435,6 +2744,7 @@ static void print_usage()
 #if defined(PX4_DIAG_FRAM_FAULT_INJECTION)
         PRINT_MODULE_USAGE_COMMAND_DESCR("fault", "Bench-only watchdog fault injection");
         PRINT_MODULE_USAGE_PARAM_COMMENT("Fault usage: mtd fault status | hold 750 | hold 2500 | schedule once | schedule hold 750");
+        PRINT_MODULE_USAGE_PARAM_COMMENT("             mtd fault heartbeat callback | heartbeat foreground");
 #endif
 
 #endif
@@ -2456,6 +2766,7 @@ static void print_usage()
 #if defined(PX4_DIAG_FRAM_FAULT_INJECTION)
     printf("mtd status | verify | stats | dump | restore | watchdog | fault\n");
     printf("Fault usage: mtd fault status | hold 750 | hold 2500 | schedule once | schedule hold 750\n");
+    printf("             mtd fault heartbeat callback | heartbeat foreground\n");
 #else
     printf("mtd status | verify | stats | dump | restore | watchdog\n");
 #endif
