@@ -682,6 +682,8 @@ static uint32_t restore_watchdog_stack_size = 0;
 static uint32_t restore_watchdog_stack_used = 0;
 static uint32_t restore_watchdog_stack_samples = 0;
 static uint32_t restore_watchdog_stack_errors = 0;
+static uint32_t restore_watchdog_terminal_stack_samples = 0;
+static uint32_t restore_watchdog_terminal_stack_errors = 0;
 
 // Persistent watchdog fault latches.
 // Cleared only by firmware restart.
@@ -822,7 +824,7 @@ static bool restore_watchdog_timing_invalid_locked(
 // Do not call while holding restore_mutex or a critical
 // section. The TCB pointer is local to this function.
 
-static void restore_watchdog_sample_stack()
+static void restore_watchdog_sample_stack(bool terminal)
 {
     size_t capacity = 0;
     size_t used = 0;
@@ -855,6 +857,11 @@ static void restore_watchdog_sample_stack()
         restore_watchdog_stack_errors++;
         restore_watchdog_stack_valid = false;
 
+        if (terminal) {
+            restore_watchdog_terminal_stack_errors++;
+        }
+
+
     } else {
 
         restore_watchdog_stack_size =
@@ -867,6 +874,9 @@ static void restore_watchdog_sample_stack()
         }
 
         restore_watchdog_stack_samples++;
+        if (terminal) {
+            restore_watchdog_terminal_stack_samples++;
+        }
 
         restore_watchdog_stack_valid =
             restore_watchdog_stack_errors == 0;
@@ -1100,17 +1110,19 @@ static void restore_watchdog_callback(void *arg)
     if (ret != 0) {
         restore_watchdog_schedule_cleanup();
     }
-
     // Stack measurement is observational and occurs
     // outside the restore mutex and critical sections.
+    //
+    // Always sample following terminal scheduling failure
+    // because no subsequent callback is guaranteed.
 
-    if (sample_stack) {
-        restore_watchdog_sample_stack();
+    if (sample_stack || ret != 0) {
+        restore_watchdog_sample_stack(ret != 0);
     }
+
 }
 
 // Consistent snapshot of watchdog metadata.
-
 struct RestoreWatchdogSnapshot {
     bool running;
     bool seen_callback;
@@ -1144,6 +1156,9 @@ struct RestoreWatchdogSnapshot {
     uint32_t stack_used;
     uint32_t stack_samples;
     uint32_t stack_errors;
+    uint32_t terminal_stack_samples;
+    uint32_t terminal_stack_errors;
+
 };
 
 static RestoreWatchdogSnapshot restore_watchdog_snapshot()
@@ -1192,6 +1207,9 @@ static RestoreWatchdogSnapshot restore_watchdog_snapshot()
     snapshot.stack_used = restore_watchdog_stack_used;
     snapshot.stack_samples = restore_watchdog_stack_samples;
     snapshot.stack_errors = restore_watchdog_stack_errors;
+
+    snapshot.terminal_stack_samples = restore_watchdog_terminal_stack_samples;
+    snapshot.terminal_stack_errors = restore_watchdog_terminal_stack_errors;
 
     leave_critical_section(flags);
 
@@ -1558,6 +1576,12 @@ static void restore_watchdog_print_status()
     printf("WATCHDOG_STACK_ERRORS=%" PRIu32 "\n",
         snapshot.stack_errors);
 
+    printf("WATCHDOG_TERMINAL_STACK_SAMPLES=%" PRIu32 "\n",
+           snapshot.terminal_stack_samples);
+
+    printf("WATCHDOG_TERMINAL_STACK_ERRORS=%" PRIu32 "\n",
+           snapshot.terminal_stack_errors);
+
     printf("WATCHDOG_EXPIRATIONS=%" PRIu32 "\n",
            restore_watchdog_expirations);
 
@@ -1754,6 +1778,7 @@ static int mtd_fault(
         strcmp(argv[0], "schedule") == 0;
 
     unsigned hold_ms = 0;
+    bool schedule_hold = false;
 
     if (is_status) {
 
@@ -1782,10 +1807,21 @@ static int mtd_fault(
 
     } else if (is_schedule) {
 
-        if (argc != 2 ||
-            strcmp(argv[1], "once") != 0) {
+        if (argc == 2 &&
+            strcmp(argv[1], "once") == 0) {
 
-            PX4_ERR("Usage: mtd fault schedule once");
+            // Schedule failure without intentional mutex hold.
+
+        } else if (argc == 3 &&
+                   strcmp(argv[1], "hold") == 0 &&
+                   strcmp(argv[2], "750") == 0) {
+
+            schedule_hold = true;
+            hold_ms = 750;
+
+        } else {
+
+            PX4_ERR("Usage: mtd fault schedule once|hold 750");
             return 1;
         }
 
@@ -1799,6 +1835,8 @@ static int mtd_fault(
 
     RestoreWatchdogSnapshot before {};
     RestoreWatchdogSnapshot after {};
+    uint32_t health_invalidations_before = 0;
+    uint32_t health_invalidations_after = 0;
 
     {
         RestoreLock lock;
@@ -1865,6 +1903,10 @@ static int mtd_fault(
             return 1;
         }
 
+        before = restore_watchdog_snapshot();
+        health_invalidations_before =
+            restore_health_invalidations;
+
         if (is_schedule) {
 
             irqstate_t flags = enter_critical_section();
@@ -1897,10 +1939,11 @@ static int mtd_fault(
             printf("FAULT_SCHEDULE_REQUESTED\n");
             printf("WRITE_ENABLED=0\n");
 
-            return 0;
-        }
+            if (!schedule_hold) {
+                return 0;
+            }
 
-        before = restore_watchdog_snapshot();
+        }
 
         printf("FAULT_HOLD_BEGIN_MS=%u\n", hold_ms);
 
@@ -1947,6 +1990,8 @@ static int mtd_fault(
         finished_at = hrt_absolute_time();
 
         after = restore_watchdog_snapshot();
+        health_invalidations_after =
+            restore_health_invalidations;
 
     } // RestoreLock releases the mutex here.
 
@@ -1970,9 +2015,50 @@ static int mtd_fault(
     printf("FAULT_TIMING_LATCHED=%u\n",
            after.timing_fault ? 1U : 0U);
 
+    if (schedule_hold) {
+
+        printf("FAULT_SCHEDULE_INJECTION_DELTA=%" PRIu32 "\n",
+               after.fault_schedule_injections -
+               before.fault_schedule_injections);
+
+        printf("FAULT_SCHEDULE_ERROR_DELTA=%" PRIu32 "\n",
+               after.schedule_errors -
+               before.schedule_errors);
+
+        printf("FAULT_SCHEDULE_CLEANUP_DELTA=%" PRIu32 "\n",
+               after.schedule_cleanups -
+               before.schedule_cleanups);
+
+        printf("FAULT_SCHEDULE_CLEANUP_MISS_DELTA=%" PRIu32 "\n",
+               after.schedule_cleanup_misses -
+               before.schedule_cleanup_misses);
+
+        printf("FAULT_HEALTH_INVALIDATION_DELTA=%" PRIu32 "\n",
+               health_invalidations_after -
+               health_invalidations_before);
+
+        printf("FAULT_TERMINAL_STACK_SAMPLE_DELTA=%" PRIu32 "\n",
+               after.terminal_stack_samples -
+               before.terminal_stack_samples);
+
+        printf("FAULT_TERMINAL_STACK_ERROR_DELTA=%" PRIu32 "\n",
+               after.terminal_stack_errors -
+               before.terminal_stack_errors);
+
+        printf("FAULT_SCHEDULE_LATCHED=%u\n",
+               after.schedule_fault ? 1U : 0U);
+
+        printf("FAULT_SCHEDULE_PENDING_AFTER=%u\n",
+               after.fault_schedule_pending ? 1U : 0U);
+
+        printf("FAULT_SCHEDULE_RESULT=%d\n",
+               after.fault_schedule_last_result);
+    }
+
     printf("WRITE_ENABLED=0\n");
 
     return 0;
+
 }
 
 #endif // PX4_DIAG_FRAM_FAULT_INJECTION
@@ -2348,7 +2434,7 @@ static void print_usage()
         PRINT_MODULE_USAGE_PARAM_COMMENT("Watchdog usage: mtd watchdog start");
 #if defined(PX4_DIAG_FRAM_FAULT_INJECTION)
         PRINT_MODULE_USAGE_COMMAND_DESCR("fault", "Bench-only watchdog fault injection");
-        PRINT_MODULE_USAGE_PARAM_COMMENT("Fault usage: mtd fault status | hold 750 | hold 2500 | schedule once");
+        PRINT_MODULE_USAGE_PARAM_COMMENT("Fault usage: mtd fault status | hold 750 | hold 2500 | schedule once | schedule hold 750");
 #endif
 
 #endif
@@ -2369,7 +2455,7 @@ static void print_usage()
 
 #if defined(PX4_DIAG_FRAM_FAULT_INJECTION)
     printf("mtd status | verify | stats | dump | restore | watchdog | fault\n");
-    printf("Fault usage: mtd fault status | hold 750 | hold 2500 | schedule once\n");
+    printf("Fault usage: mtd fault status | hold 750 | hold 2500 | schedule once | schedule hold 750\n");
 #else
     printf("mtd status | verify | stats | dump | restore | watchdog\n");
 #endif
